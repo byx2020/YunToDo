@@ -13,16 +13,16 @@
     {
       "binding": "DB",
       "database_name": "yunle-todo",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "f7e82743-4e1d-46c8-b73d-afb32b31e8be",
       "migrations_dir": "migrations"
     }
   ],
   "vars": {
     "AUTH_MODE": "self-hosted",
-    "PUBLIC_ORIGIN": "https://todo-api.example.com",
+    "PUBLIC_ORIGIN": "https://todo-api.byx2020.com",
     "ADMIN_USERNAME": "admin",
     "MAX_USERS": "10",
-    "ALLOWED_WEB_ORIGINS": "https://todo.example.com",
+    "ALLOWED_WEB_ORIGINS": "https://todo.byx2020.com",
     "WEB_CLIENT_IDS": "todo-web"
   }
 }
