@@ -25,20 +25,24 @@ import type {
   TodoStore,
 } from '../todo/store.js'
 import type {
+  CompletedCleanupResult,
   MutationApplyResult,
   SyncPage,
   TodoImportItemResult,
   TodoImportResult,
   TodoRecord,
+  ValidatedCompletedCleanupInput,
   ValidatedImportRecord,
   ValidatedMutationInput,
 } from '../todo/types.js'
 import type {
   RawAttachmentRow,
+  RawCompletedCleanupCandidateRow,
   RawMicrosoftConnectionRow,
   RawMicrosoftOAuthStateRow,
   RawMutationRow,
   RawTodoRecordRow,
+  RawTodoUsageSummaryRow,
   RawUserRow,
 } from './sql-common.js'
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
@@ -56,14 +60,25 @@ import { createD1SharedStore } from './shared-d1-store.js'
 import {
   appendAttachmentToTaskValue,
   attachmentsReserveMatches,
+  buildCompletedCleanupResult,
   buildEffectiveValueJson,
+  computeCompletedCleanupCutoffIso,
+  isMissingAttachmentsTableError,
   mapAttachmentRow,
   mapMicrosoftConnectionRow,
   mapMicrosoftOAuthStateRow,
   mapTodoRow,
   mapUserRow,
+  PRUNE_TODO_MUTATIONS_FOR_ATTEMPT_SQL,
+  PRUNE_TODO_MUTATIONS_SQL,
   removeAttachmentFromTaskValue,
+  SELECT_COMPLETED_CLEANUP_CANDIDATES_SQL,
+  SELECT_TODO_USAGE_SUMMARY_SQL,
+  selectCompletedCleanupMatches,
+  subtractDaysIso,
   toCloudAttachmentMeta,
+  TODO_MUTATIONS_MAX_ROWS_PER_USER,
+  TODO_MUTATIONS_RETENTION_DAYS,
 } from './sql-common.js'
 
 async function withD1Guard<T>(fn: () => Promise<T>): Promise<T> {
@@ -394,6 +409,18 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
               )
               .bind(mutation.listId, uid, mutation.listId)
 
+        const pruneMutationsStmt = db
+          .prepare(PRUNE_TODO_MUTATIONS_FOR_ATTEMPT_SQL)
+          .bind(
+            uid,
+            subtractDaysIso(nowIso, TODO_MUTATIONS_RETENTION_DAYS),
+            uid,
+            TODO_MUTATIONS_MAX_ROWS_PER_USER,
+            uid,
+            mutation.id,
+            attemptId,
+          )
+
         const baseStatements = [
           seqStmt,
           writeStmt,
@@ -401,6 +428,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           readMutStmt,
           readRecordStmt,
           checkListOrEmptyStmt,
+          pruneMutationsStmt,
           ...(isLimitedNewTask
             ? [
                 db
@@ -464,7 +492,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           if (mutation.listId !== null && flag === 0)
             return { status: 'conflict', error: 'list_not_found' }
           if (isLimitedNewTask && maxTasks !== null) {
-            const liveCount = Number((batchResults[6]?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0)
+            const liveCount = Number((batchResults[7]?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0)
             if (liveCount >= maxTasks)
               return { status: 'limit_exceeded', limit: maxTasks }
           }
@@ -821,6 +849,17 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           )
         }
 
+        writeStmts.push(
+          db
+            .prepare(PRUNE_TODO_MUTATIONS_SQL)
+            .bind(
+              uid,
+              subtractDaysIso(nowIso, TODO_MUTATIONS_RETENTION_DAYS),
+              uid,
+              TODO_MUTATIONS_MAX_ROWS_PER_USER,
+            ),
+        )
+
         const writeRes = await db.batch(writeStmts)
         const collided = plannedMeta.filter(meta => (writeRes[meta.stmtIdx]?.results?.length ?? 0) === 0)
         if (collided.length) {
@@ -864,6 +903,149 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         }
 
         return { items: results }
+      })
+    },
+
+    async cleanupCompletedTasks(
+      uid: string,
+      input: ValidatedCompletedCleanupInput,
+      nowIso: string = new Date().toISOString(),
+    ): Promise<CompletedCleanupResult> {
+      const cutoffIso = computeCompletedCleanupCutoffIso(input.mode, input.olderThanDays, nowIso)
+      const cutoffMs = cutoffIso
+        ? Date.parse(cutoffIso)
+        : null
+
+      return withD1Guard(async () => {
+        const candidateRows = await db
+          .prepare(SELECT_COMPLETED_CLEANUP_CANDIDATES_SQL)
+          .bind(uid)
+          .all<RawCompletedCleanupCandidateRow>()
+
+        const matched = selectCompletedCleanupMatches(candidateRows.results ?? [], cutoffMs)
+
+        const matchedCount = matched.length
+        let deletedCount = 0
+        let affectedAttachmentCount = 0
+        let cursorVal = 0
+
+        const chunkSize = 25
+
+        if (input.dryRun) {
+          const allIds = matched.map(item => item.id.toLowerCase())
+          if (allIds.length > 0) {
+            try {
+              for (let i = 0; i < allIds.length; i += chunkSize) {
+                const slice = allIds.slice(i, i + chunkSize)
+                const placeholders = slice.map(() => '?').join(', ')
+                const attRow = await db
+                  .prepare(
+                    `SELECT COUNT(*) AS cnt FROM todo_attachments
+                     WHERE uid = ? AND task_id IN (${placeholders}) AND status IN ('reserved', 'committed')`,
+                  )
+                  .bind(uid, ...slice)
+                  .first<{ cnt?: number }>()
+                affectedAttachmentCount += Number(attRow?.cnt ?? 0)
+              }
+            }
+            catch (err) {
+              if (!isMissingAttachmentsTableError(err))
+                throw err
+            }
+          }
+          const seqRow = await db
+            .prepare(`SELECT last_seq FROM todo_user_seq WHERE uid = ?`)
+            .bind(uid)
+            .first<{ last_seq?: number }>()
+          cursorVal = Number(seqRow?.last_seq ?? 0)
+        }
+        else {
+          const targets = matched.slice(0, input.limit)
+          if (targets.length > 0) {
+            await db.prepare(`INSERT OR IGNORE INTO todo_user_seq (uid, last_seq) VALUES (?, 0)`).bind(uid).run()
+            const deletedIds: string[] = []
+            for (let i = 0; i < targets.length; i += chunkSize) {
+              const slice = targets.slice(i, i + chunkSize)
+              const stmts: S[] = []
+              for (const target of slice) {
+                stmts.push(
+                  db
+                    .prepare(`UPDATE todo_user_seq SET last_seq = last_seq + 1 WHERE uid = ?`)
+                    .bind(uid),
+                )
+                stmts.push(
+                  db
+                    .prepare(
+                      `UPDATE todo_records
+                       SET version = version + 1,
+                           value_json = NULL,
+                           list_id = NULL,
+                           updated_at = ?,
+                           deleted_at = ?,
+                           change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
+                       WHERE uid = ?
+                         AND id = ?
+                         AND kind = 'task'
+                         AND version = ?
+                         AND deleted_at IS NULL
+                         AND json_extract(value_json, '$.status') = 'completed'
+                       RETURNING id`,
+                    )
+                    .bind(nowIso, nowIso, uid, uid, target.id, target.version),
+                )
+              }
+              const batchRes = await db.batch(stmts)
+              for (let j = 1; j < batchRes.length; j += 2) {
+                const returned = (batchRes[j]?.results ?? []) as Array<{ id?: string }>
+                if (returned[0]?.id)
+                  deletedIds.push(returned[0].id.toLowerCase())
+              }
+            }
+            deletedCount = deletedIds.length
+            if (deletedIds.length > 0) {
+              try {
+                for (let i = 0; i < deletedIds.length; i += chunkSize) {
+                  const slice = deletedIds.slice(i, i + chunkSize)
+                  const placeholders = slice.map(() => '?').join(', ')
+                  const attRes = await db
+                    .prepare(
+                      `UPDATE todo_attachments
+                       SET status = 'deleted', deleted_at = COALESCE(deleted_at, ?), updated_at = ?
+                       WHERE uid = ? AND task_id IN (${placeholders}) AND status IN ('reserved', 'committed')
+                       RETURNING id`,
+                    )
+                    .bind(nowIso, nowIso, uid, ...slice)
+                    .all<{ id?: string }>()
+                  affectedAttachmentCount += (attRes.results ?? []).length
+                }
+              }
+              catch (err) {
+                if (!isMissingAttachmentsTableError(err))
+                  throw err
+              }
+            }
+          }
+          const seqRow = await db
+            .prepare(`SELECT last_seq FROM todo_user_seq WHERE uid = ?`)
+            .bind(uid)
+            .first<{ last_seq?: number }>()
+          cursorVal = Number(seqRow?.last_seq ?? 0)
+        }
+
+        const usageRow = await db
+          .prepare(SELECT_TODO_USAGE_SUMMARY_SQL)
+          .bind(uid)
+          .first<RawTodoUsageSummaryRow>()
+
+        return buildCompletedCleanupResult({
+          input,
+          cutoffIso,
+          matchedCount,
+          deletedCount,
+          affectedAttachmentCount,
+          cursor: cursorVal,
+          usageRow,
+        })
       })
     },
 

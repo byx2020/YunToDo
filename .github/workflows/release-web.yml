@@ -1,0 +1,170 @@
+name: Release Web (Promote to EdgeOne Makers)
+
+on:
+  push:
+    tags:
+      - 'web-v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate and upload CI artifact without promoting edgeone-release
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-web
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate & Build Web
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      release_label: ${{ steps.meta.outputs.release_label }}
+      should_promote: ${{ steps.meta.outputs.should_promote }}
+      entry_asset: ${{ steps.build.outputs.entry_asset }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release metadata & guard source ref
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          SHA="$(git rev-parse HEAD)"
+
+          if [ "${EVENT_NAME}" = "push" ]; then
+            if ! [[ "${REF_NAME}" =~ ^web-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Release tag must match web-v<major>.<minor>.<patch> (got: ${REF_NAME})" >&2
+              exit 1
+            fi
+            SHOULD_PROMOTE="true"
+            RELEASE_LABEL="${REF_NAME}"
+          elif [ "${INPUT_DRY_RUN}" = "true" ]; then
+            SHOULD_PROMOTE="false"
+            RELEASE_LABEL="dry-run-${SHA:0:7}"
+          else
+            if [ "${REF}" != "refs/heads/main" ]; then
+              echo "Manual production promotion must be dispatched from refs/heads/main (got: ${REF}). Use dry_run=true for other refs." >&2
+              exit 1
+            fi
+            SHOULD_PROMOTE="true"
+            RELEASE_LABEL="manual-${SHA:0:7}"
+          fi
+
+          if [ "${SHOULD_PROMOTE}" = "true" ]; then
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "${SHA}" refs/remotes/origin/main; then
+              echo "Commit ${SHA} is not an ancestor of origin/main; refusing to promote." >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "sha=${SHA}"
+            echo "release_label=${RELEASE_LABEL}"
+            echo "should_promote=${SHOULD_PROMOTE}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Resolved release: label=${RELEASE_LABEL} sha=${SHA} promote=${SHOULD_PROMOTE}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint, typecheck, test, and build Web
+        id: build
+        run: |
+          pnpm exec eslint apps/web
+          node scripts/sync-smart-add-routing.mjs --check
+          pnpm -C apps/web typecheck
+          pnpm -C apps/web test
+          pnpm -C apps/web build
+          for file in apps/web/dist/index.html apps/web/dist/edgeone.json apps/web/dist/sw.js; do
+            if [ ! -f "${file}" ]; then
+              echo "Expected build output missing: ${file}" >&2
+              exit 1
+            fi
+          done
+          ENTRY_ASSET="$(grep -oE '/assets/index-[A-Za-z0-9._-]+\.js' apps/web/dist/index.html | head -n 1)"
+          if [ -z "${ENTRY_ASSET}" ]; then
+            echo "Failed to detect built entry asset in apps/web/dist/index.html" >&2
+            exit 1
+          fi
+          echo "entry_asset=${ENTRY_ASSET}" >> "${GITHUB_OUTPUT}"
+          echo "Built CI validation entry asset: ${ENTRY_ASSET}"
+
+      - name: Upload CI validation artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yunle-todo-web-ci-${{ steps.meta.outputs.release_label }}
+          path: apps/web/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  promote:
+    name: Promote Commit to edgeone-release
+    needs: validate
+    if: needs.validate.outputs.should_promote == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout validated commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Fast-forward edgeone-release branch
+        env:
+          TARGET_SHA: ${{ needs.validate.outputs.sha }}
+          RELEASE_LABEL: ${{ needs.validate.outputs.release_label }}
+          CI_ENTRY_ASSET: ${{ needs.validate.outputs.entry_asset }}
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${TARGET_SHA}" refs/remotes/origin/main; then
+            echo "Commit ${TARGET_SHA} is not an ancestor of origin/main; refusing to promote." >&2
+            exit 1
+          fi
+
+          git push origin "${TARGET_SHA}:refs/heads/edgeone-release"
+
+          {
+            echo "### Web Release Promoted"
+            echo ""
+            echo "- **Label**: \`${RELEASE_LABEL}\`"
+            echo "- **Commit**: \`${TARGET_SHA}\`"
+            echo "- **Target branch**: \`edgeone-release\` (fast-forward only)"
+            echo "- **CI validation entry**: \`${CI_ENTRY_ASSET}\`"
+            echo ""
+            echo "> **Status: Promoted (NOT yet verified live)**"
+            echo "> EdgeOne Makers rebuilds and deploys \`edgeone-release\` asynchronously in China."
+            echo "> Confirm the Makers deployment matches \`${TARGET_SHA}\` and run mainland header/asset checks before closing the release."
+            echo "> Before promoting, ensure PostgreSQL migrations and the \`yunlefun-todo\` API container are already live and healthy."
+            echo ""
+            echo "**Rollback**:"
+            echo "- Immediate rollback: restore the previous successful deployment in the EdgeOne Makers console."
+            echo "- Permanent rollback: revert the commit on \`main\`, push, and cut a new \`web-v*\` tag (never force-push \`edgeone-release\`)."
+          } >> "${GITHUB_STEP_SUMMARY}"

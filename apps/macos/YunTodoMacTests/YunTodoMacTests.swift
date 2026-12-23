@@ -78,7 +78,7 @@ nonisolated final class YunTodoMacTests: XCTestCase {
                 tier: "free",
                 membershipActive: false,
                 membershipStatus: "inactive",
-                limits: TodoEntitlementsLimits(maxTasks: 1000),
+                limits: TodoEntitlementsLimits(maxTasks: 2000),
                 usage: TodoEntitlementsUsage(activeTasks: 0, totalLiveTasks: 0, totalLiveLists: 0),
                 attachments: TodoEntitlementsAttachments(enabled: false, maxUploadBytes: 0, maxPerTask: 0, quotaUnavailable: true, quota: nil)
             )
@@ -469,6 +469,14 @@ nonisolated final class YunTodoMacTests: XCTestCase {
             SmartAddRouting.suggestList(title: "提交季度报告", personalLists: [("work", "工作"), ("shop", "购物")]),
             "work"
         )
+        XCTAssertEqual(
+            SmartAddRouting.parseDirectDraftTitles("  买牛奶 \r\n\r\n取快递\r开会\n "),
+            .success(["买牛奶", "取快递", "开会"])
+        )
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles(" \n\t "), .failure(.empty))
+        let tooMany = (1...21).map { "待办 \($0)" }.joined(separator: "\n")
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles(tooMany), .failure(.tooManyLines))
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles(String(repeating: "字", count: 201)), .failure(.lineTooLong))
     }
 
     func testStartupViewPreferencesExcludeOverviewOnMacOSAndResolveFallbacks() throws {
@@ -524,5 +532,142 @@ nonisolated final class YunTodoMacTests: XCTestCase {
         MyDayDisplayStrategyPreferences.set(.manualOnly, defaults: defaults)
         XCTAssertEqual(MyDayDisplayStrategyPreferences.current(defaults: defaults), .manualOnly)
         XCTAssertEqual(MyDayDisplayStrategy.fromRaw("unknown"), .includeOverdue)
+    }
+
+    @MainActor
+    func testMacSettingsTabsAndNavigationDefaults() {
+        XCTAssertEqual(MacSettingsTab.allCases, [.general, .account, .data, .about])
+        XCTAssertEqual(MacSettingsTab.allCases.map(\.title), ["通用", "账号与同步", "数据与集成", "关于"])
+        XCTAssertEqual(
+            MacSettingsTab.allCases.map(\.accessibilityIdentifier),
+            [
+                "mac_settings_tab_general",
+                "mac_settings_tab_account",
+                "mac_settings_tab_data",
+                "mac_settings_tab_about",
+            ]
+        )
+        XCTAssertTrue(MacSettingsTab.allCases.allSatisfy { $0.idealHeight > 0 && !$0.systemImage.isEmpty })
+
+        let navigation = MacSettingsNavigation()
+        XCTAssertEqual(navigation.selectedTab, .general)
+        navigation.select(.account)
+        XCTAssertEqual(navigation.selectedTab, .account)
+        navigation.select(.data)
+        XCTAssertEqual(navigation.selectedTab, .data)
+    }
+
+    @MainActor
+    func testMacSystemBrowserLoginOpensBrowserIgnoresStaleCallbackAndCancelsCleanly() async throws {
+        var openedURLs: [URL] = []
+        let presenter = WebAuthSessionPresenter(
+            openURL: { url in
+                openedURLs.append(url)
+                return true
+            },
+            timeoutSeconds: 30
+        )
+        let container = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            sharedHintStore: InMemorySharedAccountHintStorage(),
+            webAuthPresenter: presenter,
+            isXCTest: true
+        )
+
+        let loginTask = Task {
+            await container.startLogin(switchAccount: false)
+        }
+
+        for _ in 0..<20 where container.pendingLoginURL == nil {
+            await Task.yield()
+        }
+
+        let authorizeURL = try XCTUnwrap(container.pendingLoginURL)
+        let components = try XCTUnwrap(URLComponents(url: authorizeURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(components.queryItems?.first(where: { $0.name == "client_id" })?.value, "todo-macos")
+        XCTAssertEqual(openedURLs, [authorizeURL])
+        for _ in 0..<20 where !container.authSnapshot.busy {
+            await Task.yield()
+        }
+        XCTAssertTrue(container.authSnapshot.busy)
+
+        // Mismatched state callback must be ignored while the login attempt remains active.
+        let staleCallback = try XCTUnwrap(URL(string: "fun.yunle.todo.macos:/oauth/callback?code=stale&state=wrong-state"))
+        container.handleIncomingURL(staleCallback)
+        XCTAssertTrue(presenter.hasActiveAttempt)
+        XCTAssertEqual(container.pendingLoginURL, authorizeURL)
+
+        // Reopen action sends the exact same authorize URL to the browser.
+        XCTAssertTrue(container.reopenPendingLoginInBrowser())
+        XCTAssertEqual(openedURLs, [authorizeURL, authorizeURL])
+
+        // Cancelling clears busy state and pending URL without showing an error.
+        container.cancelLogin()
+        await loginTask.value
+        for _ in 0..<20 where container.authSnapshot.busy {
+            await Task.yield()
+        }
+
+        XCTAssertFalse(presenter.hasActiveAttempt)
+        XCTAssertNil(container.pendingLoginURL)
+        XCTAssertFalse(container.authSnapshot.busy)
+        XCTAssertNil(container.authSnapshot.errorMessage)
+    }
+
+    @MainActor
+    func testMacSystemBrowserLoginOpenFailureSetsErrorAndClearsBusy() async {
+        let presenter = WebAuthSessionPresenter(
+            openURL: { _ in false },
+            timeoutSeconds: 30
+        )
+        let container = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            sharedHintStore: InMemorySharedAccountHintStorage(),
+            webAuthPresenter: presenter,
+            isXCTest: true
+        )
+
+        await container.startLogin(switchAccount: false)
+        await Task.yield()
+
+        XCTAssertFalse(presenter.hasActiveAttempt)
+        XCTAssertNil(container.pendingLoginURL)
+        XCTAssertFalse(container.authSnapshot.busy)
+        XCTAssertNotNil(container.authSnapshot.errorMessage)
+    }
+
+    @MainActor
+    func testMacSystemBrowserDeliverCallbackMatchesAndResumes() async throws {
+        let presenter = WebAuthSessionPresenter(
+            openURL: { _ in true },
+            timeoutSeconds: 30
+        )
+        let authURL = try XCTUnwrap(URL(string: "https://auth.yunle.fun/api/auth/oauth2/authorize?client_id=todo-macos&state=expected-123"))
+
+        let authTask = Task {
+            try await presenter.authenticate(
+                url: authURL,
+                callbackScheme: "fun.yunle.todo.macos",
+                ephemeral: false
+            )
+        }
+
+        for _ in 0..<20 where !presenter.hasActiveAttempt {
+            await Task.yield()
+        }
+        XCTAssertTrue(presenter.hasActiveAttempt)
+
+        let wrongScheme = try XCTUnwrap(URL(string: "fun.yunle.todo:/oauth/callback?code=c1&state=expected-123"))
+        XCTAssertFalse(presenter.deliverCallback(wrongScheme))
+
+        let wrongState = try XCTUnwrap(URL(string: "fun.yunle.todo.macos:/oauth/callback?code=c1&state=other"))
+        XCTAssertFalse(presenter.deliverCallback(wrongState))
+
+        let matching = try XCTUnwrap(URL(string: "fun.yunle.todo.macos:/oauth/callback?code=c1&state=expected-123"))
+        XCTAssertTrue(presenter.deliverCallback(matching))
+
+        let resolved = try await authTask.value
+        XCTAssertEqual(resolved, matching)
+        XCTAssertFalse(presenter.hasActiveAttempt)
     }
 }

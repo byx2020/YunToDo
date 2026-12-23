@@ -119,7 +119,7 @@ final class TodoAppContainer {
     private(set) var sharedListsStore: SharedListsStore
     private(set) var attachmentManager: TodoAttachmentManager
     private(set) var microsoftSyncStore: MicrosoftTodoSyncStore
-    private let webAuthPresenter = WebAuthSessionPresenter()
+    private let webAuthPresenter: WebAuthSessionPresenter
 
     private(set) var storageUnavailableError: String?
     private(set) var authSnapshot: AuthSnapshot
@@ -127,6 +127,7 @@ final class TodoAppContainer {
     private(set) var entitlements: TodoEntitlementsSnapshot?
     private(set) var isLoadingEntitlements: Bool = false
     private(set) var pendingGuestMigrationPrompt: GuestMigrationPrompt?
+    private(set) var pendingLoginURL: URL? = nil
     var smartAddSavedNotice: SmartAddSavedNotice?
     var pendingDeepLinkTaskId: String?
     var pendingSharedInviteInput: String?
@@ -134,9 +135,17 @@ final class TodoAppContainer {
     var isAccountSheetPresented: Bool = false
     var requestedFilterKey: String?
 
+    static let foregroundSyncCooldownSeconds: TimeInterval = 3
+
     private var syncTask: Task<Void, Never>?
+    private var activeSyncTaskId: UUID?
+    private var syncTaskIsDebounced: Bool = false
+    private var lastAutoSyncFinishedAt: Date?
+    private let nowProvider: () -> Date
     private var authObserverId: UUID?
     private var lastAppliedAuthKey: (status: AuthStatus, uid: String?, sessionId: String?)?
+    private var activeLoginAttemptId: UUID? = nil
+    private var activeLoginState: String? = nil
     private var pathMonitor: NWPathMonitor?
     var isOffline: Bool { lastNetworkPath?.isSatisfied == false }
     private var lastNetworkPath: NetworkPathSignature?
@@ -146,11 +155,15 @@ final class TodoAppContainer {
         oauthClient: OAuthClient = OAuthClient(),
         apiClient overrideApiClient: (any TodoApiClientProtocol)? = nil,
         sharedHintStore: (any YunleSharedAccountHintStorage)? = nil,
+        webAuthPresenter: WebAuthSessionPresenter = WebAuthSessionPresenter(),
         backgroundSyncScheduler: BackgroundSyncScheduling? = nil,
         onNetworkRouteChanged: (@Sendable () async -> Void)? = nil,
         isXCTest: Bool = TodoConfig.isRunningUnderXCTest,
-        macBadgeSnapshotURL: URL? = nil
+        macBadgeSnapshotURL: URL? = nil,
+        nowProvider: @escaping () -> Date = Date.init
     ) {
+        self.nowProvider = nowProvider
+        self.webAuthPresenter = webAuthPresenter
         let resolvedAuthStorage: AuthSessionStorage = authStorage ?? (isXCTest ? InMemoryAuthStorage() : KeychainAuthStorage())
         let resolvedSharedHintStore: any YunleSharedAccountHintStorage = sharedHintStore ?? ((authStorage == nil && !isXCTest && SyncServer.active == nil) ? KeychainSharedAccountHintStore() : InMemorySharedAccountHintStorage())
         self.sharedHintStore = resolvedSharedHintStore
@@ -437,6 +450,8 @@ final class TodoAppContainer {
         }
         let previousStatus = lastAppliedAuthKey?.status
         lastAppliedAuthKey = nextKey
+        cancelScheduledSync()
+        lastAutoSyncFinishedAt = nil
         pendingGuestMigrationPrompt = nil
         smartAddSavedNotice = nil
         notificationScheduler.invalidatePendingPasses()
@@ -519,7 +534,9 @@ final class TodoAppContainer {
         publishMacBadgeSnapshot()
         #endif
         if !isXCTest && authSnapshot.status == .authenticated {
-            scheduleSync(debounced: false)
+            if shouldScheduleForegroundSync() {
+                scheduleSync(debounced: false)
+            }
             Task { [weak self] in
                 await self?.sharedListsStore.refreshInventory()
             }
@@ -613,27 +630,72 @@ final class TodoAppContainer {
         smartAddSavedNotice = SmartAddSavedNotice(count: count, hasDatedTask: hasDatedTask, uid: uid)
     }
 
+    private func cancelScheduledSync() {
+        syncTask?.cancel()
+        syncTask = nil
+        activeSyncTaskId = nil
+        syncTaskIsDebounced = false
+    }
+
+    func shouldScheduleForegroundSync(now: Date? = nil) -> Bool {
+        guard storageUnavailableError == nil, authSnapshot.status == .authenticated else {
+            return false
+        }
+        if repository.syncState.isSyncing || (activeSyncTaskId != nil && !syncTaskIsDebounced) {
+            return false
+        }
+        if repository.snapshot.pendingMutationCount > 0 || repository.syncState.lastError != nil {
+            return true
+        }
+        if let lastFinished = lastAutoSyncFinishedAt {
+            let elapsed = (now ?? nowProvider()).timeIntervalSince(lastFinished)
+            if elapsed >= 0 && elapsed < Self.foregroundSyncCooldownSeconds {
+                return false
+            }
+        }
+        return true
+    }
+
     func scheduleSync(debounced: Bool) {
         guard !isXCTest, storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
-        syncTask?.cancel()
+        cancelScheduledSync()
+        let taskId = UUID()
+        activeSyncTaskId = taskId
+        syncTaskIsDebounced = debounced
         syncTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.activeSyncTaskId == taskId {
+                    self.activeSyncTaskId = nil
+                    self.syncTask = nil
+                    self.syncTaskIsDebounced = false
+                }
+            }
             if debounced {
                 try? await Task.sleep(for: .milliseconds(700))
             }
             guard !Task.isCancelled, let self else { return }
-            _ = await self.repository.syncNow()
+            if self.activeSyncTaskId == taskId {
+                self.syncTaskIsDebounced = false
+            }
+            let result = await self.repository.syncNow()
+            if case .success = result {
+                self.lastAutoSyncFinishedAt = self.nowProvider()
+            }
             await self.refreshEntitlements(force: false)
         }
     }
 
     func syncNow() async {
         guard storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
-        syncTask?.cancel()
+        cancelScheduledSync()
         let shouldForceProfile = authSnapshot.profileScopeGranted != false
         Task { [authManager] in
             await authManager.refreshProfileIfNeeded(force: shouldForceProfile)
         }
-        _ = await repository.syncNow()
+        let result = await repository.syncNow()
+        if case .success = result {
+            lastAutoSyncFinishedAt = nowProvider()
+        }
         await refreshEntitlements(force: true)
         _ = await sharedListsStore.refreshInventory()
     }
@@ -670,6 +732,78 @@ final class TodoAppContainer {
     func refreshProfileIfNeeded(force: Bool = false) async {
         guard authSnapshot.status == .authenticated else { return }
         await authManager.refreshProfileIfNeeded(force: force)
+    }
+
+    func previewCompletedCleanup(preset: CompletedCleanupPreset) async throws -> CompletedCleanupExecutionSummary {
+        if authSnapshot.status == .authenticated,
+           let uid = authSnapshot.uid, !uid.isEmpty,
+           let apiClient
+        {
+            let response = try await apiClient.cleanupCompletedTasks(
+                CompletedCleanupRequest(
+                    mode: preset.mode,
+                    olderThanDays: preset.olderThanDays,
+                    dryRun: true,
+                    limit: nil
+                ),
+                expectedUid: uid,
+                expectedSessionId: authSnapshot.sessionId
+            )
+            return CompletedCleanupExecutionSummary(
+                matchedCount: response.matchedCount,
+                deletedCount: 0,
+                affectedAttachmentCount: response.affectedAttachmentCount,
+                isCloud: true
+            )
+        }
+        return repository.previewLocalCompletedCleanup(preset: preset)
+    }
+
+    func executeCompletedCleanup(preset: CompletedCleanupPreset) async throws -> CompletedCleanupExecutionSummary {
+        if authSnapshot.status == .authenticated,
+           let uid = authSnapshot.uid, !uid.isEmpty,
+           let apiClient
+        {
+            let sessionId = authSnapshot.sessionId
+            _ = await repository.syncNow()
+
+            var matchedCount = 0
+            var deletedCount = 0
+            var affectedAttachmentCount = 0
+            for round in 0 ..< 100 {
+                guard authSnapshot.status == .authenticated, authSnapshot.uid == uid else {
+                    throw TodoApiError(status: 409, code: "session_changed", message: "账号已切换，已停止清理")
+                }
+                let response = try await apiClient.cleanupCompletedTasks(
+                    CompletedCleanupRequest(
+                        mode: preset.mode,
+                        olderThanDays: preset.olderThanDays,
+                        dryRun: false,
+                        limit: 200
+                    ),
+                    expectedUid: uid,
+                    expectedSessionId: sessionId
+                )
+                if round == 0 {
+                    matchedCount = response.matchedCount
+                }
+                deletedCount += response.deletedCount
+                affectedAttachmentCount += response.affectedAttachmentCount
+                if !response.hasMore || response.deletedCount == 0 {
+                    break
+                }
+            }
+
+            _ = await repository.syncNow()
+            await refreshEntitlements(force: true)
+            return CompletedCleanupExecutionSummary(
+                matchedCount: matchedCount,
+                deletedCount: deletedCount,
+                affectedAttachmentCount: affectedAttachmentCount,
+                isCloud: true
+            )
+        }
+        return repository.executeLocalCompletedCleanup(preset: preset)
     }
 
     #if os(iOS)
@@ -709,28 +843,71 @@ final class TodoAppContainer {
     #endif
 
     func startLogin(switchAccount: Bool = false) async {
-        authManager.clearError()
-        authManager.setBusy(true)
-        defer { authManager.setBusy(false) }
-        guard let url = authManager.beginAuthUrl(switchAccount: switchAccount) else { return }
-        await performWebAuth(url: url, ephemeral: switchAccount)
+        await beginWebLogin(ephemeral: switchAccount) {
+            authManager.beginAuthUrl(switchAccount: switchAccount)
+        }
     }
 
     func upgradeProfileScope() async {
-        authManager.clearError()
-        authManager.setBusy(true)
-        defer { authManager.setBusy(false) }
-        guard let url = authManager.beginProfileUpgradeAuthUrl() else { return }
-        await performWebAuth(url: url, ephemeral: false)
+        await beginWebLogin(ephemeral: false) {
+            authManager.beginProfileUpgradeAuthUrl()
+        }
     }
 
-    private func performWebAuth(url: URL, ephemeral: Bool) async {
+    func cancelLogin() {
+        let state = activeLoginState
+        activeLoginAttemptId = nil
+        activeLoginState = nil
+        pendingLoginURL = nil
+        webAuthPresenter.cancel()
+        if let state {
+            authManager.cancelLogin(state: state)
+        }
+        authManager.setBusy(false)
+    }
+
+    @discardableResult
+    func reopenPendingLoginInBrowser() -> Bool {
+        webAuthPresenter.reopenActiveURL()
+    }
+
+    private func beginWebLogin(ephemeral: Bool, buildURL: () -> URL?) async {
+        if activeLoginAttemptId != nil {
+            cancelLogin()
+        }
+        let attemptId = UUID()
+        activeLoginAttemptId = attemptId
+        authManager.clearError()
+        authManager.setBusy(true)
+        defer {
+            if activeLoginAttemptId == attemptId {
+                activeLoginAttemptId = nil
+                activeLoginState = nil
+                pendingLoginURL = nil
+                authManager.setBusy(false)
+            }
+        }
+        guard let url = buildURL() else { return }
+        let state = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "state" })?
+            .value
+        activeLoginState = state
+        await performWebAuth(url: url, ephemeral: ephemeral, attemptId: attemptId, state: state)
+    }
+
+    private func performWebAuth(url: URL, ephemeral: Bool, attemptId: UUID? = nil, state: String? = nil) async {
+        pendingLoginURL = url
         do {
             let callbackURL = try await webAuthPresenter.authenticate(
                 url: url,
                 callbackScheme: TodoConfig.callbackScheme,
                 ephemeral: ephemeral
             )
+            if attemptId == nil || activeLoginAttemptId == attemptId {
+                pendingLoginURL = nil
+            }
+            guard attemptId == nil || activeLoginAttemptId == attemptId else { return }
             let outcome = await authManager.completeCallback(url: callbackURL)
             if case .failure(let error) = outcome,
                !(error is SessionSwitchedError),
@@ -740,9 +917,20 @@ final class TodoAppContainer {
                 authManager.setAuthError(msg)
             }
         } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
-            // User dismissed system login sheet
+            if attemptId == nil || activeLoginAttemptId == attemptId {
+                pendingLoginURL = nil
+                if let state {
+                    authManager.cancelLogin(state: state)
+                }
+            }
         } catch {
-            authManager.setAuthError(error.localizedDescription)
+            if attemptId == nil || activeLoginAttemptId == attemptId {
+                pendingLoginURL = nil
+                if let state {
+                    authManager.cancelLogin(state: state)
+                }
+                authManager.setAuthError(error.localizedDescription)
+            }
         }
     }
 
@@ -779,7 +967,8 @@ final class TodoAppContainer {
             sharedHintStore.writeHint(nil)
             sharedHint = nil
         }
-        syncTask?.cancel()
+        cancelScheduledSync()
+        lastAutoSyncFinishedAt = nil
         notificationScheduler.invalidatePendingPasses()
         #if os(iOS)
         if enableBackgroundSync {
@@ -947,6 +1136,19 @@ final class TodoAppContainer {
         }
 
         if isOAuthScheme, (url.host == nil || url.host?.isEmpty == true), url.path == TodoConfig.callbackPath {
+            #if os(macOS)
+            if !isXCTest {
+                NSApp.activate(ignoringOtherApps: true)
+                (NSApp.mainWindow ?? NSApp.windows.first(where: \.isVisible))?.makeKeyAndOrderFront(nil)
+            }
+            if webAuthPresenter.deliverCallback(url) {
+                return
+            }
+            if webAuthPresenter.hasActiveAttempt {
+                // Ignore stale/mismatched callbacks while an active login flow is awaiting its state.
+                return
+            }
+            #endif
             Task {
                 await authManager.completeCallback(url: url)
             }

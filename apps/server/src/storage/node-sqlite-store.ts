@@ -26,20 +26,24 @@ import type {
   TodoStore,
 } from '../todo/store.js'
 import type {
+  CompletedCleanupResult,
   MutationApplyResult,
   SyncPage,
   TodoImportItemResult,
   TodoImportResult,
   TodoRecord,
+  ValidatedCompletedCleanupInput,
   ValidatedImportRecord,
   ValidatedMutationInput,
 } from '../todo/types.js'
 import type {
   RawAttachmentRow,
+  RawCompletedCleanupCandidateRow,
   RawMicrosoftConnectionRow,
   RawMicrosoftOAuthStateRow,
   RawMutationRow,
   RawTodoRecordRow,
+  RawTodoUsageSummaryRow,
   RawUserRow,
 } from './sql-common.js'
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
@@ -56,14 +60,24 @@ import { createNodeSqliteSharedStore } from './shared-sqlite-store.js'
 import {
   appendAttachmentToTaskValue,
   attachmentsReserveMatches,
+  buildCompletedCleanupResult,
   buildEffectiveValueJson,
+  computeCompletedCleanupCutoffIso,
+  isMissingAttachmentsTableError,
   mapAttachmentRow,
   mapMicrosoftConnectionRow,
   mapMicrosoftOAuthStateRow,
   mapTodoRow,
   mapUserRow,
+  PRUNE_TODO_MUTATIONS_SQL,
   removeAttachmentFromTaskValue,
+  SELECT_COMPLETED_CLEANUP_CANDIDATES_SQL,
+  SELECT_TODO_USAGE_SUMMARY_SQL,
+  selectCompletedCleanupMatches,
+  subtractDaysIso,
   toCloudAttachmentMeta,
+  TODO_MUTATIONS_MAX_ROWS_PER_USER,
+  TODO_MUTATIONS_RETENTION_DAYS,
 } from './sql-common.js'
 
 function isSqliteAvailabilityError(error: unknown): boolean {
@@ -303,10 +317,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
             ).run(nowIso, nowIso, uid, mutation.id.toLowerCase())
           }
           catch (err) {
-            const msg = err instanceof Error
-              ? err.message
-              : String(err)
-            if (!/no such table:\s*todo_attachments/i.test(msg))
+            if (!isMissingAttachmentsTableError(err))
               throw err
           }
         }
@@ -326,6 +337,9 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           `INSERT INTO todo_mutations (uid, mutation_id, record_id, kind, request_hash, response_json, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
         ).run(uid, mutation.mutationId, mutation.id, mutation.kind, mutation.requestHash, JSON.stringify(finalRecord), nowIso)
+
+        db.prepare(PRUNE_TODO_MUTATIONS_SQL)
+          .run(uid, subtractDaysIso(nowIso, TODO_MUTATIONS_RETENTION_DAYS), uid, TODO_MUTATIONS_MAX_ROWS_PER_USER)
 
         return { status: 'ok', record: finalRecord }
       })
@@ -480,12 +494,147 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           results.push({ id: item.id, status })
         }
 
+        if (applyChanges && results.some(item => item.status === 'created')) {
+          db.prepare(PRUNE_TODO_MUTATIONS_SQL)
+            .run(uid, subtractDaysIso(nowIso, TODO_MUTATIONS_RETENTION_DAYS), uid, TODO_MUTATIONS_MAX_ROWS_PER_USER)
+        }
+
         return { items: results }
       }
 
       return applyChanges
         ? runImmediate(db, execute)
         : withSqliteGuard(execute)
+    },
+
+    async cleanupCompletedTasks(
+      uid: string,
+      input: ValidatedCompletedCleanupInput,
+      nowIso: string = new Date().toISOString(),
+    ): Promise<CompletedCleanupResult> {
+      const cutoffIso = computeCompletedCleanupCutoffIso(input.mode, input.olderThanDays, nowIso)
+      const cutoffMs = cutoffIso
+        ? Date.parse(cutoffIso)
+        : null
+
+      const execute = (): CompletedCleanupResult => {
+        const candidateRows = db.prepare(SELECT_COMPLETED_CLEANUP_CANDIDATES_SQL).all(uid) as unknown as RawCompletedCleanupCandidateRow[]
+        const matched = selectCompletedCleanupMatches(candidateRows, cutoffMs)
+
+        const matchedCount = matched.length
+        let deletedCount = 0
+        let affectedAttachmentCount = 0
+        let cursorVal = 0
+
+        const countAttachmentsForIds = (taskIds: string[]): number => {
+          if (taskIds.length === 0)
+            return 0
+          let total = 0
+          try {
+            const stmtCache = new Map<number, ReturnType<typeof db.prepare>>()
+            for (let i = 0; i < taskIds.length; i += 200) {
+              const slice = taskIds.slice(i, i + 200).map(id => id.toLowerCase())
+              let stmt = stmtCache.get(slice.length)
+              if (!stmt) {
+                const placeholders = slice.map(() => '?').join(', ')
+                stmt = db.prepare(
+                  `SELECT COUNT(*) AS cnt FROM todo_attachments
+                   WHERE uid = ? AND task_id IN (${placeholders}) AND status IN ('reserved', 'committed')`,
+                )
+                stmtCache.set(slice.length, stmt)
+              }
+              const row = stmt.get(uid, ...slice) as { cnt?: number } | undefined
+              total += Number(row?.cnt ?? 0)
+            }
+          }
+          catch (err) {
+            if (!isMissingAttachmentsTableError(err))
+              throw err
+          }
+          return total
+        }
+
+        if (input.dryRun) {
+          affectedAttachmentCount = countAttachmentsForIds(matched.map(item => item.id))
+          const seqRow = db.prepare(`SELECT last_seq FROM todo_user_seq WHERE uid = ?`).get(uid) as { last_seq?: number } | undefined
+          cursorVal = Number(seqRow?.last_seq ?? 0)
+        }
+        else {
+          const targets = matched.slice(0, input.limit)
+          if (targets.length > 0) {
+            db.prepare(`INSERT OR IGNORE INTO todo_user_seq (uid, last_seq) VALUES (?, 0)`).run(uid)
+            const seqRow = db.prepare(`SELECT last_seq FROM todo_user_seq WHERE uid = ?`).get(uid) as { last_seq?: number } | undefined
+            let nextSeq = Number(seqRow?.last_seq ?? 0)
+            const deleteStmt = db.prepare(
+              `UPDATE todo_records
+               SET version = version + 1,
+                   value_json = NULL,
+                   list_id = NULL,
+                   updated_at = ?,
+                   deleted_at = ?,
+                   change_seq = ?
+               WHERE uid = ?
+                 AND id = ?
+                 AND kind = 'task'
+                 AND version = ?
+                 AND deleted_at IS NULL
+                 AND json_extract(value_json, '$.status') = 'completed'`,
+            )
+            const deletedIds: string[] = []
+            for (const target of targets) {
+              const candidateSeq = nextSeq + 1
+              const res = deleteStmt.run(nowIso, nowIso, candidateSeq, uid, target.id, target.version)
+              if (Number(res.changes ?? 0) > 0) {
+                nextSeq = candidateSeq
+                deletedIds.push(target.id.toLowerCase())
+              }
+            }
+            deletedCount = deletedIds.length
+            if (deletedCount > 0) {
+              db.prepare(`UPDATE todo_user_seq SET last_seq = ? WHERE uid = ?`).run(nextSeq, uid)
+              cursorVal = nextSeq
+              try {
+                for (let i = 0; i < deletedIds.length; i += 200) {
+                  const slice = deletedIds.slice(i, i + 200)
+                  const placeholders = slice.map(() => '?').join(', ')
+                  const attRes = db.prepare(
+                    `UPDATE todo_attachments
+                     SET status = 'deleted', deleted_at = COALESCE(deleted_at, ?), updated_at = ?
+                     WHERE uid = ? AND task_id IN (${placeholders}) AND status IN ('reserved', 'committed')`,
+                  ).run(nowIso, nowIso, uid, ...slice)
+                  affectedAttachmentCount += Number(attRes.changes ?? 0)
+                }
+              }
+              catch (err) {
+                if (!isMissingAttachmentsTableError(err))
+                  throw err
+              }
+            }
+            else {
+              cursorVal = nextSeq
+            }
+          }
+          else {
+            const seqRow = db.prepare(`SELECT last_seq FROM todo_user_seq WHERE uid = ?`).get(uid) as { last_seq?: number } | undefined
+            cursorVal = Number(seqRow?.last_seq ?? 0)
+          }
+        }
+
+        const usageRow = db.prepare(SELECT_TODO_USAGE_SUMMARY_SQL).get(uid) as RawTodoUsageSummaryRow | undefined
+        return buildCompletedCleanupResult({
+          input,
+          cutoffIso,
+          matchedCount,
+          deletedCount,
+          affectedAttachmentCount,
+          cursor: cursorVal,
+          usageRow,
+        })
+      }
+
+      return input.dryRun
+        ? withSqliteGuard(execute)
+        : runImmediate(db, execute)
     },
 
     async ensureAdminUser(input): Promise<void> {

@@ -1,8 +1,6 @@
 package `fun`.yunle.todo.ui
 
 import android.Manifest
-import android.appwidget.AppWidgetManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -105,6 +103,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -157,7 +156,16 @@ import `fun`.yunle.todo.widget.MyDayWidgetReceiver
 import `fun`.yunle.todo.widget.QuickAddWidgetReceiver
 import `fun`.yunle.todo.widget.TodoListWidgetReceiver
 import `fun`.yunle.todo.widget.TodoWidgetUpdater
+import `fun`.yunle.todo.widget.WidgetPinFeedback
+import `fun`.yunle.todo.widget.WidgetPinLaunchResult
+import `fun`.yunle.todo.widget.WidgetPinTone
+import `fun`.yunle.todo.widget.buildUnsupportedPinFeedback
+import `fun`.yunle.todo.widget.getBoundWidgetIds
+import `fun`.yunle.todo.widget.launchSystemPinWidgetRequest
+import `fun`.yunle.todo.widget.monitorPinWidgetOutcome
+import `fun`.yunle.todo.widget.openWidgetPermissionSettings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -1449,6 +1457,13 @@ fun TodoHomeScreen(
                 },
                 onImportBackupJson = { rawJson, expectedUid, expectedSessionId ->
                     repository.importBackupJson(rawJson, expectedUid, expectedSessionId)
+                },
+                localCompletedCount = snapshot.tasks.count { it.value.isCompleted },
+                onPreviewCompletedCleanup = { preset ->
+                    repository.previewCompletedCleanup(preset)
+                },
+                onExecuteCompletedCleanup = { preset ->
+                    repository.executeCompletedCleanup(preset)
                 },
                 onCheckLegacyMicrosoft = {
                     repository.fetchLegacyMicrosoftConnected()
@@ -3419,6 +3434,13 @@ private fun SyncInfoSheet(
     onMigrateLocal: () -> Unit,
     onExportBackupJson: (expectedUid: String, expectedSessionId: String?) -> String,
     onImportBackupJson: (rawJson: String, expectedUid: String, expectedSessionId: String?) -> BackupImportOutcome,
+    localCompletedCount: Int = 0,
+    onPreviewCompletedCleanup: suspend (`fun`.yunle.todo.data.model.CompletedCleanupPreset) -> `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary = {
+        `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary(0, 0, 0, false)
+    },
+    onExecuteCompletedCleanup: suspend (`fun`.yunle.todo.data.model.CompletedCleanupPreset) -> `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary = {
+        `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary(0, 0, 0, false)
+    },
     onCheckLegacyMicrosoft: suspend () -> Boolean = { false },
     onDisconnectLegacyMicrosoft: suspend (expectedUid: String, expectedSessionId: String?) -> Result<Unit> = { _, _ -> Result.success(Unit) },
     onSignOut: () -> Unit,
@@ -3431,6 +3453,7 @@ private fun SyncInfoSheet(
     var isDisconnectingLegacyMs by remember { mutableStateOf(false) }
     var pendingDisconnectLegacyMsTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var legacyMsFeedback by remember { mutableStateOf<String?>(null) }
+    var showCleanupCompletedDialog by remember { mutableStateOf(false) }
     LaunchedEffect(authSnapshot.status, activeUid, authSnapshot.sessionId) {
         pendingDisconnectLegacyMsTarget = null
         if (authSnapshot.status == AuthStatus.AUTHENTICATED) {
@@ -3447,7 +3470,40 @@ private fun SyncInfoSheet(
     var backupFeedback by remember { mutableStateOf<String?>(null) }
     var pendingExportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var pendingImportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
-    var widgetPinFeedback by remember { mutableStateOf<String?>(null) }
+    val windowInfo = LocalWindowInfo.current
+    var widgetPinFeedback by remember { mutableStateOf<WidgetPinFeedback?>(null) }
+    var widgetPinWatchJob by remember { mutableStateOf<Job?>(null) }
+    DisposableEffect(Unit) {
+        onDispose {
+            widgetPinWatchJob?.cancel()
+        }
+    }
+    val triggerPinWidget: (String, Class<*>) -> Unit = { label, providerClass ->
+        widgetPinWatchJob?.cancel()
+        widgetPinWatchJob = null
+        val beforeIds = getBoundWidgetIds(context, providerClass)
+        when (launchSystemPinWidgetRequest(context, providerClass)) {
+            WidgetPinLaunchResult.UNSUPPORTED -> {
+                widgetPinFeedback = buildUnsupportedPinFeedback(label)
+            }
+
+            WidgetPinLaunchResult.LAUNCHED -> {
+                widgetPinWatchJob = scope.launch {
+                    monitorPinWidgetOutcome(
+                        widgetLabel = label,
+                        providerClass = providerClass,
+                        beforeIds = beforeIds,
+                        readCurrentIds = { getBoundWidgetIds(context, providerClass) },
+                        isHostForegroundFocused = {
+                            windowInfo.isWindowFocused &&
+                                lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        },
+                        onFeedback = { widgetPinFeedback = it },
+                    )
+                }
+            }
+        }
+    }
     var sheetPage by rememberSaveable { mutableStateOf("main") }
     var hasNotificationPermission by remember {
         mutableStateOf(checkNotificationPermission(context))
@@ -3561,6 +3617,9 @@ private fun SyncInfoSheet(
                     onImportBackup = {
                         pendingImportTarget = activeUid to authSnapshot.sessionId
                         importLauncher.launch(arrayOf("application/json", "text/plain"))
+                    },
+                    onOpenCleanupCompleted = {
+                        showCleanupCompletedDialog = true
                     },
                     onOpenWebUrl = { url ->
                         runCatching {
@@ -3878,6 +3937,7 @@ private fun SyncInfoSheet(
                                 val maxTasks = entitlements.limits.maxTasks
                                 if (maxTasks != null) {
                                     val liveCount = entitlements.usage.totalLiveTasks
+                                    val completedCount = (liveCount - entitlements.usage.activeTasks).coerceAtLeast(0)
                                     val nearLimit = liveCount >= (maxTasks * 4) / 5
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -3893,6 +3953,25 @@ private fun SyncInfoSheet(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = if (nearLimit) ImportantAmber else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
+                                    }
+                                    if (completedCount > 0 || nearLimit) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = "含已完成 $completedCount 条",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            TextButton(
+                                                onClick = { showCleanupCompletedDialog = true },
+                                                modifier = Modifier.testTag("account_quota_cleanup_completed_button"),
+                                            ) {
+                                                Text("清理已完成", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
                                     }
                                 }
                             } else if (isLoadingEntitlements) {
@@ -4091,31 +4170,88 @@ private fun SyncInfoSheet(
                     FilterChip(
                         selected = false,
                         onClick = {
-                            widgetPinFeedback = requestPinWidget(context, MyDayWidgetReceiver::class.java)
+                            triggerPinWidget("我的一天", MyDayWidgetReceiver::class.java)
                         },
                         label = { Text("我的一天") },
+                        modifier = Modifier.testTag("settings_pin_widget_my_day"),
                     )
                     FilterChip(
                         selected = false,
                         onClick = {
-                            widgetPinFeedback = requestPinWidget(context, TodoListWidgetReceiver::class.java)
+                            triggerPinWidget("待办清单", TodoListWidgetReceiver::class.java)
                         },
                         label = { Text("待办清单") },
+                        modifier = Modifier.testTag("settings_pin_widget_list"),
                     )
                     FilterChip(
                         selected = false,
                         onClick = {
-                            widgetPinFeedback = requestPinWidget(context, QuickAddWidgetReceiver::class.java)
+                            triggerPinWidget("快速添加", QuickAddWidgetReceiver::class.java)
                         },
                         label = { Text("快速添加") },
+                        modifier = Modifier.testTag("settings_pin_widget_quick_add"),
                     )
                 }
-                if (!widgetPinFeedback.isNullOrBlank()) {
-                    Text(
-                        text = widgetPinFeedback!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                widgetPinFeedback?.let { feedback ->
+                    val containerColor = when (feedback.tone) {
+                        WidgetPinTone.WARNING -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                        WidgetPinTone.SUCCESS -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                        WidgetPinTone.INFO -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                    }
+                    val titleColor = when (feedback.tone) {
+                        WidgetPinTone.WARNING -> MaterialTheme.colorScheme.error
+                        WidgetPinTone.SUCCESS -> MaterialTheme.colorScheme.primary
+                        WidgetPinTone.INFO -> MaterialTheme.colorScheme.onSurface
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = containerColor,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_pin_widget_feedback"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = feedback.title,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = titleColor,
+                            )
+                            if (!feedback.detail.isNullOrBlank()) {
+                                Text(
+                                    text = feedback.detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (feedback.showPermissionSettingsAction) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { openWidgetPermissionSettings(context) },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.testTag("settings_pin_widget_open_permissions"),
+                                    ) {
+                                        Text("前往权限设置")
+                                    }
+                                    val retryLabel = feedback.retryWidgetLabel
+                                    val retryProvider = feedback.retryProviderClass
+                                    if (retryLabel != null && retryProvider != null) {
+                                        TextButton(
+                                            onClick = { triggerPinWidget(retryLabel, retryProvider) },
+                                            modifier = Modifier.testTag("settings_pin_widget_retry"),
+                                        ) {
+                                            Text("重试")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -4275,6 +4411,25 @@ private fun SyncInfoSheet(
             },
         )
     }
+
+    if (showCleanupCompletedDialog) {
+        CleanupCompletedDialog(
+            isAuthenticated = authSnapshot.status == AuthStatus.AUTHENTICATED,
+            entitlements = entitlements,
+            localCompletedCount = localCompletedCount,
+            onPreview = onPreviewCompletedCleanup,
+            onExecute = onExecuteCompletedCleanup,
+            onCleaned = { summary ->
+                val attNote = if (summary.affectedAttachmentCount > 0) {
+                    "，并同步清理 ${summary.affectedAttachmentCount} 个附件"
+                } else {
+                    ""
+                }
+                backupFeedback = "已清理 ${summary.deletedCount} 条已完成待办$attNote"
+            },
+            onDismiss = { showCleanupCompletedDialog = false },
+        )
+    }
 }
 
 @Composable
@@ -4286,6 +4441,7 @@ private fun DataAndIntegrationsSheetContent(
     legacyMsFeedback: String?,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
+    onOpenCleanupCompleted: () -> Unit = {},
     onOpenWebUrl: (String) -> Unit,
     onRequestDisconnectLegacyMs: () -> Unit,
     onBack: () -> Unit,
@@ -4338,7 +4494,7 @@ private fun DataAndIntegrationsSheetContent(
                 style = MaterialTheme.typography.labelLarge,
             )
             Text(
-                text = "仅导出或恢复当前分区（$partitionLabel）的清单与待办，导入时自动去重。",
+                text = "仅导出或恢复当前分区（$partitionLabel）的清单与待办，导入时自动去重。JSON 备份仅包含任务文本与附件元数据，不包含图片文件本身。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -4353,6 +4509,14 @@ private fun DataAndIntegrationsSheetContent(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("导入 JSON 备份恢复")
+            }
+            OutlinedButton(
+                onClick = onOpenCleanupCompleted,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("data_backup_cleanup_completed_button"),
+            ) {
+                Text("清理已完成待办")
             }
             if (!backupFeedback.isNullOrBlank()) {
                 Text(
@@ -4447,19 +4611,6 @@ private fun checkNotificationPermission(context: Context): Boolean {
         context,
         Manifest.permission.POST_NOTIFICATIONS,
     ) == PackageManager.PERMISSION_GRANTED
-}
-
-private fun requestPinWidget(context: Context, providerClass: Class<*>): String {
-    val manager = AppWidgetManager.getInstance(context)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager.isRequestPinAppWidgetSupported) {
-        val launched = runCatching {
-            manager.requestPinAppWidget(ComponentName(context, providerClass), null, null)
-        }.getOrDefault(false)
-        if (launched) {
-            return "已发起添加到桌面请求，请在系统弹窗中确认"
-        }
-    }
-    return "当前桌面不支持一键固定，请在桌面双指捏合 → 添加小部件 → 搜索「云待办」（或在「安卓小部件」中查找）"
 }
 
 private fun openAppDetailsSettings(context: Context) {
