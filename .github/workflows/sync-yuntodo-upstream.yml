@@ -6,9 +6,13 @@ name: Sync YunToDo with upstream
 # the workflow can push with the repository-scoped GITHUB_TOKEN.
 #
 # Modeled after byx2020/EdgeEver's sync-edgeever-upstream workflow:
-#   schedule (poll upstream) + workflow_dispatch (manual run with channel),
+#   schedule (poll upstream stable Releases) + workflow_dispatch (manual run),
 #   merge-only updates (no force push), verification before publishing,
 #   issue reporting on failure, optional Cloudflare deploy hook.
+#
+# Only stable releases are synced: pre-releases, drafts and unreleased main
+# commits are ignored. Each sync merges the commit tagged by the latest
+# non-prerelease, non-draft GitHub Release.
 
 on:
   schedule:
@@ -17,14 +21,6 @@ on:
     - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
-      channel:
-        description: "更新通道：edge = 上游 main 最新提交；stable = 上游最新正式 Release"
-        required: true
-        default: edge
-        type: choice
-        options:
-          - edge
-          - stable
       force_redeploy:
         description: "已对齐时仍推送空提交以重新触发 Cloudflare 部署（默认否）"
         required: false
@@ -50,7 +46,6 @@ jobs:
       UPSTREAM_REPOSITORY: YunLeFun/todo
       UPSTREAM_BRANCH: main
       SYNC_BRANCH: main
-      UPDATE_CHANNEL: ${{ inputs.channel || vars.YUNTODO_UPDATE_CHANNEL || 'edge' }}
       FORCE_REDEPLOY: ${{ inputs.force_redeploy || 'false' }}
 
     steps:
@@ -71,7 +66,7 @@ jobs:
             exit 1
           fi
 
-      - name: Resolve upstream target and decide update
+      - name: Resolve latest stable upstream release and decide update
         id: plan
         shell: bash
         run: |
@@ -80,49 +75,53 @@ jobs:
           git remote remove upstream 2>/dev/null || true
           git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
 
-          fetched=false
+          # Only stable releases are eligible. GitHub's releases/latest endpoint
+          # excludes drafts and pre-releases, and we validate that explicitly so
+          # beta/RC/pre-release tags can never be auto-synced.
+          release_json=""
           for attempt in 1 2 3; do
-            if git fetch --force --tags upstream \
-              "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"; then
-              fetched=true
+            if release_json="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" 2>/dev/null)" && [ -n "${release_json}" ]; then
               break
             fi
-            echo "Fetch upstream failed (attempt ${attempt}), retrying..."
+            echo "Fetch upstream latest release failed (attempt ${attempt}), retrying..."
             sleep $((attempt * 5))
           done
-          if [ "${fetched}" != "true" ]; then
-            echo "::error title=Upstream unavailable::无法获取上游 ${UPSTREAM_REPOSITORY}（网络或上游不可用）。本次运行未做任何修改。" >&2
+
+          release_tag=""
+          if [ -n "${release_json}" ]; then
+            is_stable="$(printf '%s' "${release_json}" | jq -r '(.draft == false and .prerelease == false)' 2>/dev/null || echo false)"
+            if [ "${is_stable}" = "true" ]; then
+              release_tag="$(printf '%s' "${release_json}" | jq -r '.tag_name // empty' 2>/dev/null || true)"
+            fi
+          fi
+          if [ -z "${release_tag}" ]; then
+            echo "::error title=Upstream stable release unavailable::无法读取 ${UPSTREAM_REPOSITORY} 的最新正式 Release（仅同步非草稿、非预发布的稳定版本，且不会回退同步 prerelease 或 main 提交）。本次运行未做任何修改。" >&2
             exit 1
           fi
 
-          case "${UPDATE_CHANNEL}" in
-            edge)
-              target_ref="upstream/${UPSTREAM_BRANCH}"
-              target_label="${UPSTREAM_BRANCH} (edge)"
-              ;;
-            stable)
-              release_tag=""
-              for attempt in 1 2 3; do
-                release_tag="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
-                if [ -n "${release_tag}" ]; then
-                  break
-                fi
-                sleep 3
-              done
-              if [ -z "${release_tag}" ]; then
-                echo "::error title=Upstream release unavailable::无法读取 ${UPSTREAM_REPOSITORY} 的最新正式 Release。" >&2
-                exit 1
-              fi
-              target_ref="${release_tag}"
-              target_label="${release_tag} (stable)"
-              ;;
-            *)
-              echo "::error::不支持的更新通道：${UPDATE_CHANNEL}" >&2
-              exit 1
-              ;;
-          esac
+          release_name="$(printf '%s' "${release_json}" | jq -r '.name // empty' 2>/dev/null || true)"
+          target_label="${release_tag} (stable)"
+          [ -n "${release_name}" ] && target_label="${release_tag} (stable: ${release_name})"
+          target_ref="${release_tag}"
 
-          target_commit="$(git rev-parse "${target_ref}^{commit}")"
+          fetched=false
+          for attempt in 1 2 3; do
+            if git fetch --force --tags upstream \
+              "+refs/tags/${release_tag}:refs/tags/${release_tag}" \
+              "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}" && \
+              git rev-parse --verify --quiet "${release_tag}^{commit}" >/dev/null; then
+              fetched=true
+              break
+            fi
+            echo "Fetch upstream release tag ${release_tag} failed (attempt ${attempt}), retrying..."
+            sleep $((attempt * 5))
+          done
+          if [ "${fetched}" != "true" ]; then
+            echo "::error title=Upstream unavailable::无法获取上游稳定版标签 ${release_tag}（网络或上游不可用）。本次运行未做任何修改。" >&2
+            exit 1
+          fi
+
+          target_commit="$(git rev-parse "${release_tag}^{commit}")"
           head_commit="$(git rev-parse HEAD)"
 
           if git merge-base --is-ancestor "${target_commit}" HEAD; then
@@ -152,24 +151,24 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
           {
-            echo "### YunToDo upstream sync / 上游同步评估"
+            echo "### YunToDo upstream sync / 上游稳定版同步评估"
             echo ""
             echo "| 字段 | 值 |"
             echo "| --- | --- |"
-            echo "| 同步通道 | \`${UPDATE_CHANNEL}\` |"
+            echo "| 同步通道 | \`stable\`（仅正式 Release，忽略预发布/草稿） |"
             echo "| 上游目标 | \`${target_label}\` (\`${target_commit:0:12}\`) |"
             echo "| 同步前 fork main | \`${head_commit:0:12}\` |"
             echo "| 判定 | \`${decision}\` (update=${update_required}, republish=${republish_only}) |"
             echo ""
             case "${decision}" in
               already_on_target)
-                echo "**已与上游目标对齐**：无需合并或推送；不会触发部署。"
+                echo "**已与上游最新稳定版对齐**：无需合并或推送；不会触发部署。"
                 ;;
               redeploy_only)
                 echo "**已对齐且手动要求重新部署**：将推送一个空提交以触发 Cloudflare 构建。"
                 ;;
               merge_required)
-                echo "**上游有新提交**：将把上游目标合并进 \`${SYNC_BRANCH}\`，保留 fork 的 \`apps/server/wrangler.jsonc\` 与 \`.github/workflows/**\`，校验通过后推送。"
+                echo "**上游发布了新的稳定版**：将把标签 \`${release_tag}\` 合并进 \`${SYNC_BRANCH}\`，保留 fork 的 \`apps/server/wrangler.jsonc\` 与 \`.github/workflows/**\`，校验通过后推送。"
                 ;;
             esac
           } >> "${GITHUB_STEP_SUMMARY}"
