@@ -47,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.BuildConfig
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.config.TodoConfig
+import `fun`.yunle.todo.update.AppUpdateAboutSection
+import `fun`.yunle.todo.update.AppUpdateController
 
 internal data class YunleAppCatalogItem(
     val id: String,
@@ -151,6 +153,7 @@ internal object YunleAboutCatalog {
 
 @Composable
 internal fun AboutSheetContent(
+    updateManager: AppUpdateController? = null,
     onBack: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -248,6 +251,8 @@ internal fun AboutSheetContent(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+
+                    AppUpdateAboutSection(controller = updateManager)
 
                     if (TodoConfig.WEB_ORIGIN.isNotEmpty()) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

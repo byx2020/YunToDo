@@ -2,8 +2,8 @@ import java.net.URI
 import java.util.Properties
 
 plugins {
-    id("com.android.application") version "9.5.1"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.4.21"
+    id("com.android.application") version "9.5.3"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.5.0"
 }
 
 val localProps = Properties().apply {
@@ -46,6 +46,10 @@ val todoRedirectUri = resolveTodoConfig("TODO_REDIRECT_URI", "$todoCallbackSchem
 val todoWebOrigin = resolveTodoConfigAllowEmpty("TODO_WEB_ORIGIN", "https://todo.yunle.fun").trimEnd('/')
 val todoPrivacyPolicyUrl = resolveTodoConfigAllowEmpty("TODO_PRIVACY_POLICY_URL", "https://www.yunle.fun/docs/privacy-policy")
 val todoAccountManagementUrl = resolveTodoConfigAllowEmpty("TODO_ACCOUNT_MANAGEMENT_URL", todoAuthOrigin)
+val todoAndroidUpdateManifestUrl = resolveTodoConfigAllowEmpty(
+    "TODO_ANDROID_UPDATE_MANIFEST_URL",
+    "https://dl.yunle.fun/todo/android-latest.json",
+)
 
 val parsedRedirectScheme = runCatching { URI(todoRedirectUri).scheme }.getOrNull()
 require(!parsedRedirectScheme.isNullOrBlank() && parsedRedirectScheme.equals(todoCallbackScheme, ignoreCase = true)) {
@@ -62,8 +66,8 @@ android {
         applicationId = todoApplicationId
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.1.5"
+        versionCode = 8
+        versionName = "0.1.7"
 
         manifestPlaceholders["todoCallbackScheme"] = todoCallbackScheme
         buildConfigField("String", "TODO_AUTH_ORIGIN", "\"${escapeJavaLiteral(todoAuthOrigin)}\"")
@@ -75,6 +79,7 @@ android {
         buildConfigField("String", "TODO_WEB_ORIGIN", "\"${escapeJavaLiteral(todoWebOrigin)}\"")
         buildConfigField("String", "TODO_PRIVACY_POLICY_URL", "\"${escapeJavaLiteral(todoPrivacyPolicyUrl)}\"")
         buildConfigField("String", "TODO_ACCOUNT_MANAGEMENT_URL", "\"${escapeJavaLiteral(todoAccountManagementUrl)}\"")
+        buildConfigField("String", "TODO_ANDROID_UPDATE_MANIFEST_URL", "\"${escapeJavaLiteral(todoAndroidUpdateManifestUrl)}\"")
     }
 
     signingConfigs {
@@ -86,6 +91,21 @@ android {
                 keyAlias = System.getenv("YUNLE_ANDROID_KEY_ALIAS")
                 keyPassword = System.getenv("YUNLE_ANDROID_KEY_PASSWORD")
             }
+        }
+    }
+
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("direct") {
+            dimension = "distribution"
+            isDefault = true
+            buildConfigField("String", "DISTRIBUTION_CHANNEL", "\"direct\"")
+            buildConfigField("Boolean", "SELF_UPDATE_ENABLED", "true")
+        }
+        create("store") {
+            dimension = "distribution"
+            buildConfigField("String", "DISTRIBUTION_CHANNEL", "\"store\"")
+            buildConfigField("Boolean", "SELF_UPDATE_ENABLED", "false")
         }
     }
 
@@ -129,21 +149,22 @@ android {
 }
 
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2026.11.01"))
-    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
+    implementation("androidx.activity:activity-compose:1.13.1")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     implementation("fun.yunle:auth:0.6.0")
-    implementation("androidx.browser:browser:1.8.0")
-    implementation("androidx.glance:glance-appwidget:1.1.1")
-    implementation("androidx.glance:glance-material3:1.1.1")
-    implementation("androidx.work:work-runtime-ktx:2.10.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    "directImplementation"("fun.yunle:updater:0.1.0")
+    implementation("androidx.browser:browser:1.10.0")
+    implementation("androidx.glance:glance-appwidget:1.2.0")
+    implementation("androidx.glance:glance-material3:1.2.0")
+    implementation("androidx.work:work-runtime-ktx:2.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.18.1")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
 }

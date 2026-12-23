@@ -209,6 +209,7 @@ fun TodoHomeScreen(
     authManager: TodoAuthManager,
     sharedListsRepository: SharedListsRepository? = null,
     attachmentManager: TodoAttachmentManager? = null,
+    updateManager: `fun`.yunle.todo.update.AppUpdateController? = null,
     pendingGuestMigrationPrompt: StateFlow<GuestMigrationPrompt?>? = null,
     initialTaskId: String? = null,
     onConsumedInitialTask: () -> Unit = {},
@@ -1135,7 +1136,7 @@ fun TodoHomeScreen(
                 lists = snapshot.lists,
                 availableTags = availableTags,
                 onDismiss = { editingTaskId = null },
-                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, tags, noteText, checklistItems ->
+                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
                     val saved = repository.updateTask(
                         taskId = editingTask.id,
                         title = title,
@@ -1150,6 +1151,7 @@ fun TodoHomeScreen(
                         tags = tags,
                         noteText = noteText,
                         checklistItems = checklistItems,
+                        checklistChanges = checklistChanges,
                     )
                     if (saved != null) {
                         editingTaskId = null
@@ -1411,6 +1413,7 @@ fun TodoHomeScreen(
             SyncInfoSheet(
                 authManager = authManager,
                 authSnapshot = authSnapshot,
+                updateManager = updateManager,
                 syncState = syncState,
                 activeUid = snapshot.activeUid,
                 pendingCount = snapshot.pendingMutationCount,
@@ -1594,6 +1597,11 @@ fun TodoHomeScreen(
                 },
             )
         }
+
+        `fun`.yunle.todo.update.AppUpdateDialogHost(
+            controller = updateManager,
+            suppressed = activePrompt != null,
+        )
     }
 }
 
@@ -3415,6 +3423,7 @@ internal data class UsageHistory(
 private fun SyncInfoSheet(
     authManager: TodoAuthManager,
     authSnapshot: AuthSnapshot,
+    updateManager: `fun`.yunle.todo.update.AppUpdateController? = null,
     syncState: SyncUiState,
     activeUid: String,
     pendingCount: Int,
@@ -3596,6 +3605,7 @@ private fun SyncInfoSheet(
         when (sheetPage) {
             "about" -> {
                 AboutSheetContent(
+                    updateManager = updateManager,
                     onBack = { sheetPage = "main" },
                     onDismiss = onDismiss,
                 )

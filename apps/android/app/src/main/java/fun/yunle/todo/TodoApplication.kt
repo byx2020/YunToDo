@@ -20,6 +20,8 @@ import `fun`.yunle.todo.data.sync.TodoAttachmentManager
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import `fun`.yunle.todo.data.sync.TodoSyncScheduler
 import `fun`.yunle.todo.notifications.TodoReminderScheduler
+import `fun`.yunle.todo.update.AppUpdateController
+import `fun`.yunle.todo.update.AppUpdateHost
 import `fun`.yunle.todo.widget.TodoWidgetUpdater
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +59,10 @@ class TodoApplication : Application() {
 
     val reminderScheduler: TodoReminderScheduler by lazy {
         TodoReminderScheduler(this)
+    }
+
+    val updateManager: AppUpdateController? by lazy {
+        AppUpdateHost.create(this, appScope)
     }
 
     val repository: TodoRepository by lazy {
