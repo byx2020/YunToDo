@@ -1,0 +1,367 @@
+name: Sync YunToDo with upstream
+
+# Keeps YunToDo (a customized GitHub Fork of YunLeFun/todo) aligned with the
+# upstream repository. The fork's Cloudflare settings in
+# apps/server/wrangler.jsonc and its own .github/workflows/** are preserved so
+# the workflow can push with the repository-scoped GITHUB_TOKEN.
+#
+# Modeled after byx2020/EdgeEver's sync-edgeever-upstream workflow:
+#   schedule (poll upstream) + workflow_dispatch (manual run with channel),
+#   merge-only updates (no force push), verification before publishing,
+#   issue reporting on failure, optional Cloudflare deploy hook.
+
+on:
+  schedule:
+    # Hourly poll. GitHub may delay scheduled runs, and disables schedules on
+    # repositories without activity for 60 days until workflow_dispatch is run.
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "更新通道：edge = 上游 main 最新提交；stable = 上游最新正式 Release"
+        required: true
+        default: edge
+        type: choice
+        options:
+          - edge
+          - stable
+      force_redeploy:
+        description: "已对齐时仍推送空提交以重新触发 Cloudflare 部署（默认否）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: yuntodo-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'byx2020/YunToDo'
+    name: Sync fork with YunLeFun/todo
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM_REPOSITORY: YunLeFun/todo
+      UPSTREAM_BRANCH: main
+      SYNC_BRANCH: main
+      UPDATE_CHANNEL: ${{ inputs.channel || vars.YUNTODO_UPDATE_CHANNEL || 'edge' }}
+      FORCE_REDEPLOY: ${{ inputs.force_redeploy || 'false' }}
+
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Require a GitHub Fork of upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          is_fork="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.fork')"
+          parent="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.parent.full_name // empty')"
+          if [ "${is_fork}" != "true" ] || [ "${parent}" != "${UPSTREAM_REPOSITORY}" ]; then
+            echo "::error::${GITHUB_REPOSITORY} 必须是 ${UPSTREAM_REPOSITORY} 的 GitHub Fork（当前 fork=${is_fork}, parent=${parent}）。" >&2
+            exit 1
+          fi
+
+      - name: Resolve upstream target and decide update
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+
+          fetched=false
+          for attempt in 1 2 3; do
+            if git fetch --force --tags upstream \
+              "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"; then
+              fetched=true
+              break
+            fi
+            echo "Fetch upstream failed (attempt ${attempt}), retrying..."
+            sleep $((attempt * 5))
+          done
+          if [ "${fetched}" != "true" ]; then
+            echo "::error title=Upstream unavailable::无法获取上游 ${UPSTREAM_REPOSITORY}（网络或上游不可用）。本次运行未做任何修改。" >&2
+            exit 1
+          fi
+
+          case "${UPDATE_CHANNEL}" in
+            edge)
+              target_ref="upstream/${UPSTREAM_BRANCH}"
+              target_label="${UPSTREAM_BRANCH} (edge)"
+              ;;
+            stable)
+              release_tag=""
+              for attempt in 1 2 3; do
+                release_tag="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+                if [ -n "${release_tag}" ]; then
+                  break
+                fi
+                sleep 3
+              done
+              if [ -z "${release_tag}" ]; then
+                echo "::error title=Upstream release unavailable::无法读取 ${UPSTREAM_REPOSITORY} 的最新正式 Release。" >&2
+                exit 1
+              fi
+              target_ref="${release_tag}"
+              target_label="${release_tag} (stable)"
+              ;;
+            *)
+              echo "::error::不支持的更新通道：${UPDATE_CHANNEL}" >&2
+              exit 1
+              ;;
+          esac
+
+          target_commit="$(git rev-parse "${target_ref}^{commit}")"
+          head_commit="$(git rev-parse HEAD)"
+
+          if git merge-base --is-ancestor "${target_commit}" HEAD; then
+            aligned=true
+          else
+            aligned=false
+          fi
+
+          update_required=false
+          republish_only=false
+          decision="already_on_target"
+          if [ "${aligned}" = "true" ] && [ "${FORCE_REDEPLOY}" = "true" ]; then
+            republish_only=true
+            decision="redeploy_only"
+          elif [ "${aligned}" != "true" ]; then
+            update_required=true
+            decision="merge_required"
+          fi
+
+          {
+            echo "target_ref=${target_label}"
+            echo "target_commit=${target_commit}"
+            echo "head_commit=${head_commit}"
+            echo "update_required=${update_required}"
+            echo "republish_only=${republish_only}"
+            echo "decision=${decision}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### YunToDo upstream sync / 上游同步评估"
+            echo ""
+            echo "| 字段 | 值 |"
+            echo "| --- | --- |"
+            echo "| 同步通道 | \`${UPDATE_CHANNEL}\` |"
+            echo "| 上游目标 | \`${target_label}\` (\`${target_commit:0:12}\`) |"
+            echo "| 同步前 fork main | \`${head_commit:0:12}\` |"
+            echo "| 判定 | \`${decision}\` (update=${update_required}, republish=${republish_only}) |"
+            echo ""
+            case "${decision}" in
+              already_on_target)
+                echo "**已与上游目标对齐**：无需合并或推送；不会触发部署。"
+                ;;
+              redeploy_only)
+                echo "**已对齐且手动要求重新部署**：将推送一个空提交以触发 Cloudflare 构建。"
+                ;;
+              merge_required)
+                echo "**上游有新提交**：将把上游目标合并进 \`${SYNC_BRANCH}\`，保留 fork 的 \`apps/server/wrangler.jsonc\` 与 \`.github/workflows/**\`，校验通过后推送。"
+                ;;
+            esac
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Merge upstream into fork main
+        id: merge
+        if: steps.plan.outputs.update_required == 'true'
+        env:
+          TARGET_COMMIT: ${{ steps.plan.outputs.target_commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "yuntodo-updater[bot]"
+          git config user.email "yuntodo-updater[bot]@users.noreply.github.com"
+
+          if ! git merge --no-ff --no-commit "${TARGET_COMMIT}"; then
+            echo "::error title=Automatic merge conflict::上游变更与 YunToDo 本地修改发生冲突，已中止合并且未推送；请手动处理后重试。" >&2
+            echo "Conflicted files:"
+            git diff --name-only --diff-filter=U || true
+            git status --short || true
+            git merge --abort || true
+            exit 1
+          fi
+
+          # GITHUB_TOKEN pushes cannot add/modify/delete workflow files.
+          # Keep the fork's own .github/workflows/** and sync everything else.
+          git rm -r -q -f --ignore-unmatch -- .github/workflows
+          git checkout HEAD -- .github/workflows
+          if ! git diff --quiet HEAD -- .github/workflows || ! git diff --cached --quiet HEAD -- .github/workflows; then
+            echo "::error title=Workflow preservation failed::无法保持 .github/workflows 不变，已中止同步。" >&2
+            git merge --abort || true
+            exit 1
+          fi
+
+          # The fork-specific Cloudflare deployment values must survive every sync.
+          for needle in \
+            'f7e82743-4e1d-46c8-b73d-afb32b31e8be' \
+            'https://todo-api.byx2020.com' \
+            'https://todo.byx2020.com'; do
+            if ! grep -Fq -- "${needle}" apps/server/wrangler.jsonc; then
+              echo "::error title=Fork configuration missing::同步后 apps/server/wrangler.jsonc 缺少必需配置 ${needle}，已中止且未推送。" >&2
+              git merge --abort || true
+              exit 1
+            fi
+          done
+
+          echo "Merged ${TARGET_COMMIT} cleanly (workflow files and fork Cloudflare config preserved)."
+
+      - name: Set up pnpm
+        if: steps.plan.outputs.update_required == 'true'
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        if: steps.plan.outputs.update_required == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Verify merged tree before publishing
+        if: steps.plan.outputs.update_required == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm check
+
+      - name: Publish sync to fork main
+        id: publish
+        if: steps.plan.outputs.update_required == 'true' || steps.plan.outputs.republish_only == 'true'
+        env:
+          TARGET_REF: ${{ steps.plan.outputs.target_ref }}
+          TARGET_COMMIT: ${{ steps.plan.outputs.target_commit }}
+          UPDATE_REQUIRED: ${{ steps.plan.outputs.update_required }}
+          REPUBLISH_ONLY: ${{ steps.plan.outputs.republish_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "yuntodo-updater[bot]"
+          git config user.email "yuntodo-updater[bot]@users.noreply.github.com"
+
+          if [ "${REPUBLISH_ONLY}" = "true" ] && [ "${UPDATE_REQUIRED}" != "true" ]; then
+            git commit --allow-empty -m "chore: retrigger YunToDo Cloudflare deployment"
+            echo "mode=empty_commit" >> "${GITHUB_OUTPUT}"
+          else
+            git commit \
+              -m "chore: sync YunToDo with upstream ${TARGET_REF}" \
+              -m "YunToDo-Upstream-Commit: ${TARGET_COMMIT}"
+            if ! git diff --quiet HEAD^ HEAD -- .github/workflows; then
+              echo "::error::同步提交不得修改 .github/workflows，已停止推送。" >&2
+              exit 1
+            fi
+            echo "mode=merge_commit" >> "${GITHUB_OUTPUT}"
+          fi
+
+          # Never force-push: a concurrent main update or branch protection will
+          # fail safely; the next run re-merges on top of the latest main.
+          if ! git push origin "HEAD:${SYNC_BRANCH}"; then
+            echo "::error title=Push rejected::无法推送同步提交到 ${SYNC_BRANCH}（远端有新提交或分支保护限制）；未使用强制推送。" >&2
+            exit 1
+          fi
+          echo "Published $(git rev-parse --short=12 HEAD) to ${SYNC_BRANCH}"
+
+      - name: Trigger optional Cloudflare Deploy Hook
+        id: deploy
+        if: steps.publish.outcome == 'success'
+        env:
+          DEPLOY_HOOK_URL: ${{ secrets.YUNTODO_DEPLOY_HOOK_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${DEPLOY_HOOK_URL:-}" ]; then
+            echo "method=git_push" >> "${GITHUB_OUTPUT}"
+            echo "未配置 YUNTODO_DEPLOY_HOOK_URL；依赖 Cloudflare Git 集成在 main 推送后自动构建（Pages 项目 yuntodo 与 Worker yunle-todo-server）。" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          curl -fsS -X POST "${DEPLOY_HOOK_URL}" >/dev/null
+          echo "method=git_push_and_deploy_hook" >> "${GITHUB_OUTPUT}"
+          echo "已额外调用 YUNTODO_DEPLOY_HOOK_URL。" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Report result
+        if: always() && steps.plan.outcome == 'success'
+        env:
+          TARGET_REF: ${{ steps.plan.outputs.target_ref }}
+          TARGET_COMMIT: ${{ steps.plan.outputs.target_commit }}
+          UPDATE_REQUIRED: ${{ steps.plan.outputs.update_required }}
+          REPUBLISH_ONLY: ${{ steps.plan.outputs.republish_only }}
+          DECISION: ${{ steps.plan.outputs.decision }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          PUBLISH_MODE: ${{ steps.publish.outputs.mode }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          DEPLOY_METHOD: ${{ steps.deploy.outputs.method }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          final_commit="$(git rev-parse HEAD)"
+          git_result="未请求（未推送）"
+          deploy_result="未请求（无需推送）"
+          notice_level="notice"
+          notice_title="YunToDo sync check"
+          notice_body="YunToDo 已与上游 ${TARGET_REF} 对齐，无需变更。"
+
+          if [ "${UPDATE_REQUIRED}" = "true" ] || [ "${REPUBLISH_ONLY}" = "true" ]; then
+            if [ "${PUBLISH_OUTCOME}" != "success" ]; then
+              git_result="失败（\`${PUBLISH_OUTCOME}\`）"
+              deploy_result="未请求（发布失败）"
+              notice_level="error"
+              notice_title="YunToDo sync publish failed"
+              notice_body="YunToDo 未能发布上游 ${TARGET_REF}，main 与线上部署保持不变。"
+            elif [ "${PUBLISH_MODE}" = "empty_commit" ]; then
+              git_result="已推送重新部署空提交"
+              deploy_result="由 main 推送触发 Cloudflare Git 集成（method=\`${DEPLOY_METHOD:-git_push}\`）"
+              notice_title="YunToDo redeploy requested"
+              notice_body="已推送空提交 ${final_commit:0:12}；请确认 Cloudflare 构建了该提交。"
+            else
+              git_result="已推送合并提交（\`${PUBLISH_MODE}\`）"
+              deploy_result="由 main 推送触发 Cloudflare Git 集成（method=\`${DEPLOY_METHOD:-git_push}\`）"
+              notice_title="YunToDo synced"
+              notice_body="已将上游 ${TARGET_REF} 合并并推送到 main：${final_commit:0:12}；请确认 Cloudflare 构建了该提交。"
+            fi
+          fi
+
+          {
+            echo ""
+            echo "### YunToDo upstream sync result / 同步结果"
+            echo ""
+            echo "| 字段 | 值 |"
+            echo "| --- | --- |"
+            echo "| 上游目标 | \`${TARGET_REF}\` (\`${TARGET_COMMIT:0:12}\`) |"
+            echo "| 最终 main | \`${final_commit:0:12}\` |"
+            echo "| 判定 | \`${DECISION}\` |"
+            echo "| Git 发布 | ${git_result} |"
+            echo "| 部署触发 | ${deploy_result} |"
+            echo ""
+            echo "线上部署状态不由本工作流验证；请在 Cloudflare Deployments 中确认对应提交的构建结果。"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "::${notice_level} title=${notice_title}::${notice_body}"
+          echo "result target=${TARGET_REF} final=${final_commit:0:12} decision=${DECISION} publish=${PUBLISH_OUTCOME:-none} mode=${PUBLISH_MODE:-none} deploy=${DEPLOY_METHOD:-none}"
+
+      - name: Open issue when sync fails
+        if: failure()
+        continue-on-error: true
+        env:
+          TARGET_REF: ${{ steps.plan.outputs.target_ref || 'unknown' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          title="YunToDo automatic upstream sync requires attention"
+          body="Automatic sync from \`${UPSTREAM_REPOSITORY}\` (${TARGET_REF}) failed or was blocked. YunToDo \`${SYNC_BRANCH}\` and the production deployment were left unchanged by this run (unless a push already succeeded before a later step failed). Review the failed workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          existing="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${title} in:title" --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+          if [ -z "${existing}" ]; then
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${title}" --body "${body}"
+          else
+            echo "已有未关闭的跟踪 issue #${existing}，不再重复创建。"
+          fi
