@@ -18,11 +18,11 @@ on:
   schedule:
     # Hourly poll. GitHub may delay scheduled runs, and disables schedules on
     # repositories without activity for 60 days until workflow_dispatch is run.
-    - cron: "23 * * * *"
+    - cron: '23 * * * *'
   workflow_dispatch:
     inputs:
       force_redeploy:
-        description: "已对齐时仍推送空提交以重新触发 Cloudflare 部署（默认否）"
+        description: 已对齐时仍推送空提交以重新触发 Cloudflare 部署（默认否）
         required: false
         default: false
         type: boolean
