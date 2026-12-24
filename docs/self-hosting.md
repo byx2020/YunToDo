@@ -44,7 +44,7 @@ Android、iOS 和 macOS 在重启前仍使用原服务，此时可点「撤销�
 | 模式 (`AUTH_MODE`) | 适用场景 | 工作方式 |
 |---|---|---|
 | `self-hosted` | 个人或家庭自建实例 | 内置 OAuth2 S256 PKCE 授权服务（`/api/auth/oauth2/authorize|token|userinfo`）与账号中心（`/api/auth/account`）；默认仅管理员可登录（由环境变量初始化），配置 `INVITE_CODE` 后开启家庭邀请码新用户注册（受 `MAX_USERS` 上限保护）。清空 `INVITE_CODE` 会关闭新成员注册，已注册成员仍保留登录能力（如需停用成员可设置 `users.disabled_at`）。使用内置 SQLite / D1 存储。 |
-| `external` | 官方 `todo-api.yunle.fun` 或第三方 OIDC Provider 独立部署 | 通过 JWKS 验证外部 Bearer JWT（默认对齐 `https://auth.yunle.fun/api/auth` 的 `EdDSA` `at+jwt`、`azp === client_id`、5 分钟有效期、`EXTERNAL_ALLOWED_CLIENT_IDS` 白名单、账号状态校验以及 fail-closed 的 `ALLOWED_SUBJECTS` 准入控制；`AUTH_ORIGIN` 默认随 `EXTERNAL_AUTH_ISSUER` 推导）。若显式设置了 `EXTERNAL_ALLOWED_CLIENT_IDS` 则始终优先采用显式白名单；否则在未开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true`、非官方/自定义 OIDC 或关闭强校验时回退至静态 7 客户端白名单，仅在显式开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true` 且满足官方 issuer + 官方 resource + 强校验全开时才将客户端准入委托给所配置的实时状态端点（状态端点返回 HTTP `400` 或 `{ active: false }` 时仅按当前请求拒绝 `403` 且不触发冷却，其余非 `2xx` HTTP 状态、超时、网络故障或非法 JSON 返回 `503` 并触发 1 秒共享冷却保护，详见 [docs/api.md](./api.md)）。支持配置 `DATABASE_URL` / `TODO_SYNC_DATABASE_URL` 直连现网 PostgreSQL（调用 `todo_sync.*` 存储过程与 RLS，包含 `/v1/todos/import/preview` 与 `/v1/todos/import/apply`），亦可注入自定义 `TodoStore`。 |
+| `external` | 官方 `todo-api.yunle.fun` 或第三方 OIDC Provider 独立部署 | 通过 JWKS 验证外部 Bearer JWT（默认对齐 `https://auth.yunle.fun/api/auth` 的 `EdDSA` `at+jwt`、`azp === client_id`、5 分钟有效期、`EXTERNAL_ALLOWED_CLIENT_IDS` 白名单、账号状态校验以及 fail-closed 的 `ALLOWED_SUBJECTS` 准入控制；`AUTH_ORIGIN` 默认随 `EXTERNAL_AUTH_ISSUER` 推导）。若显式设置了 `EXTERNAL_ALLOWED_CLIENT_IDS` 则始终优先采用显式白名单；否则在未开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true`、非官方/自定义 OIDC 或关闭强校验时回退至静态 8 客户端白名单（含 `todo-cli`；自建模式可通过 `CLI_REDIRECT_URI` 覆盖其回环回调地址 `http://127.0.0.1:43821/oauth/callback`），仅在显式开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true` 且满足官方 issuer + 官方 resource + 强校验全开时才将客户端准入委托给所配置的实时状态端点（状态端点返回 HTTP `400` 或 `{ active: false }` 时仅按当前请求拒绝 `403` 且不触发冷却，其余非 `2xx` HTTP 状态、超时、网络故障或非法 JSON 返回 `503` 并触发 1 秒共享冷却保护，详见 [docs/api.md](./api.md)）。支持配置 `DATABASE_URL` / `TODO_SYNC_DATABASE_URL` 直连现网 PostgreSQL（调用 `todo_sync.*` 存储过程与 RLS，包含 `/v1/todos/import/preview` 与 `/v1/todos/import/apply`），亦可注入自定义 `TodoStore`。 |
 
 ---
 
@@ -246,9 +246,9 @@ pnpm server:artifact
 > 2. **环境变量**：当配置了 `TODO_MEMBERSHIP_AUTHORITY_URL` + `TODO_MEMBERSHIP_AUTHORITY_SECRET`（推荐 `http://yunlefun-main-api:3816/internal/v1/finance/membership-authority`，向后兼容 `STORAGE_MEMBERSHIP_NATIVE_URL` `/internal/v1/finance/storage-membership` + `TODO_MEMBERSHIP_NATIVE_TOKEN` / `STORAGE_MEMBERSHIP_NATIVE_TOKEN`）、`AUTH_STATUS_URL` + `AUTH_STATUS_SECRET` 或 `TODO_ATTACHMENT_QUOTA_URL` + `TODO_ATTACHMENT_QUOTA_SECRET` 时，`TODO_ENFORCE_MEMBERSHIP` 默认开启；默认限制与引导参数为 `TODO_FREE_MAX_TASKS=2000`、`TODO_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS=60`、`TODO_MEMBERSHIP_URL=https://www.yunle.fun/pricing`。详见 [membership.md](./membership.md)。
 
 > **共享项目清单与标签字段迁移（SQLite / D1 / PostgreSQL 增量迁移）**：
-> 1. **Docker / Node SQLite**：进程启动自动按顺序应用到 `apps/server/migrations/0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`。
-> 2. **Cloudflare D1**：通过 `wrangler d1 migrations apply <db> --remote` 按序应用 `0005_shared_lists.sql` ~ `0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`。
-> 3. **PostgreSQL 生产库**（需以 schema owner `todo_sync_owner` 执行）：
+> 1. **Docker / Node SQLite**：进程启动自动按顺序应用到 `apps/server/migrations/0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`、`0011_todo_mutations_retention.sql`、`0012_todo_record_created_at.sql`。
+> 2. **Cloudflare D1**：通过 `wrangler d1 migrations apply <db> --remote` 按序应用 `0005_shared_lists.sql` ~ `0012_todo_record_created_at.sql`。
+> 3. **PostgreSQL 生产库**（需以 schema owner `todo_sync_owner` 执行，含顶层 `created_at` 与无损时间戳修复函数 `20261224010000_todo_record_created_at_and_timestamp_repair.sql`）：
 >    ```bash
 >    TODO_SYNC_DATABASE_URL="postgresql://todo_sync_owner:<password>@10.0.0.3:5432/yunlefun_todo" \
 >    TODO_SYNC_DATABASE_CA=/etc/yunlefun/main-api/ca.crt \
@@ -270,6 +270,7 @@ pnpm server:artifact
 >      pnpm server:migrate:pg -- --only 20261214050000_shared_list_group_tags.sql
 >      pnpm server:migrate:pg -- --only 20261221010000_shared_list_admin.sql
 >      pnpm server:migrate:pg -- --only 20261222010000_todo_completed_cleanup_and_mutations_retention.sql
+>      pnpm server:migrate:pg -- --only 20261224010000_todo_record_created_at_and_timestamp_repair.sql
 >    ```
 >    个人回执裁剪与批量清理已完成待办还需在 SQLite/D1 侧应用 `0011_todo_mutations_retention.sql`（Node 本地 SQLite 启动自动应用；D1 通过 `wrangler d1 migrations apply` 应用）。
 >    可直接在 Docker Compose 的 `.env` 中覆盖防滥用上限变量（`docker-compose.yml` 已透传至容器）：`TODO_SHARED_MAX_OWNED_LISTS`（默认 `20`）、`TODO_SHARED_MAX_JOINED_LISTS`（`50`）、`TODO_SHARED_MAX_MEMBERS_PER_LIST`（`20`）、`TODO_SHARED_MAX_TASKS_PER_LIST`（`300`）、`TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST`（`5`）。使用方式见 [shared-lists.md](./shared-lists.md)。
