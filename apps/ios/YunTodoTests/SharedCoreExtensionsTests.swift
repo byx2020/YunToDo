@@ -192,6 +192,20 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
             updatedAt: "2026-12-14T02:00:00Z"
         )
 
+        var completed = t1
+        completed.id = "done"
+        completed.value.status = .completed
+        let counts = TodoOverviewCounts(tasks: [t1, t2, completed], today: today)
+        XCTAssertEqual(counts.today, 1)
+        XCTAssertEqual(counts.all, 2)
+        XCTAssertEqual(counts.inbox, 1)
+        XCTAssertEqual(counts.planned, 1)
+        XCTAssertEqual(counts.important, 1)
+        XCTAssertFalse(counts.hasOverdue)
+        XCTAssertEqual(counts.byList, ["l1": 1])
+        let group = TodoListGroupBucket(group: .init(id: "g", name: "分组"), lists: [list], isCollapsed: true)
+        XCTAssertEqual(group.openTaskCount(listCounts: counts.byList), 1)
+
         XCTAssertEqual(TodoFilter.today.filterTasks([t1, t2], today: today).map(\.id), ["t1"])
         XCTAssertEqual(TodoFilter.customList("l1").displayTitle(lists: [list]), "工作")
         XCTAssertEqual(TodoSortMode.default.sortTasks([t2, t1]).map(\.id), ["t1", "t2"])
@@ -314,7 +328,7 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .today)
+        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .last)
         XCTAssertEqual(StartupViewOption.fromRaw("invalid"), .today)
         #if os(iOS)
         XCTAssertTrue(StartupViewOption.platformOptions.contains(.overview))
@@ -322,14 +336,29 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
         XCTAssertFalse(StartupViewOption.platformOptions.contains(.overview))
         #endif
 
-        StartupViewPreferences.setOption(.last, defaults: defaults)
-        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .last)
-
         StartupViewPreferences.saveLastViewKey("list:WORK", uid: "uid-a", serverOrigin: nil, defaults: defaults)
         StartupViewPreferences.saveLastViewKey("shared:s-1", uid: "uid-a", serverOrigin: "https://self.example", defaults: defaults)
         XCTAssertEqual(StartupViewPreferences.loadLastViewKey(uid: "uid-a", serverOrigin: nil, defaults: defaults), "list:WORK")
         XCTAssertEqual(StartupViewPreferences.loadLastViewKey(uid: "uid-a", serverOrigin: "https://self.example", defaults: defaults), "shared:s-1")
         XCTAssertNil(StartupViewPreferences.loadLastViewKey(uid: "uid-b", serverOrigin: nil, defaults: defaults))
+
+        func startup(_ uid: String) -> ResolvedStartupTarget {
+            StartupViewPreferences.resolve(
+                option: StartupViewPreferences.option(defaults: defaults),
+                lastViewKey: StartupViewPreferences.loadLastViewKey(uid: uid, serverOrigin: nil, defaults: defaults),
+                validListIds: ["work"],
+                isAuthenticated: true,
+                supportsOverview: true
+            )
+        }
+        XCTAssertEqual(startup("uid-a").filter, .customList("work"))
+        XCTAssertEqual(startup("uid-b").filter, .today)
+        StartupViewPreferences.saveLastViewKey("overview", uid: "uid-a", serverOrigin: nil, defaults: defaults)
+        XCTAssertTrue(startup("uid-a").showOverview)
+        StartupViewPreferences.setOption(.today, defaults: defaults)
+        XCTAssertEqual(startup("uid-a"), ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil))
+        StartupViewPreferences.setOption(.last, defaults: defaults)
+        XCTAssertTrue(startup("uid-a").showOverview)
 
         XCTAssertEqual(
             StartupViewPreferences.resolve(
@@ -403,6 +432,46 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testRestoredListUpdatesWhenSelectionDayOrAccountChanges() throws {
+        let date = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-12-21"))
+        let task = TodoTaskItem(
+            id: "open", version: 1,
+            value: TodoTaskValue(
+                title: "计划", dueDateTime: TodoDateTime(dateTime: "2026-12-21", timeZone: "UTC"),
+                tags: ["Work", "Home"], rawJson: "{}"
+            ),
+            updatedAt: "2026-12-21T01:00:00Z"
+        )
+        var completed = task
+        completed.id = "done"
+        completed.value.status = .completed
+        let cache = TodoTaskListState.Cache()
+        var input = TodoTaskListState.Input(
+            snapshot: TodoUiSnapshot(tasks: [task, completed]), filter: .planned, sortMode: .default,
+            searchText: "", tagFilter: .all, viewMode: .byTag, myDayStrategy: .includeOverdue,
+            today: date, lingering: .init(), isMultiSelectMode: false, showCompleted: false, selectedTaskIds: []
+        )
+        XCTAssertEqual(cache.state(for: input).plannedBuckets.map(\.horizon), [.today])
+        XCTAssertTrue(cache.state(for: input).hasSelectableTasks)
+        XCTAssertTrue(cache.state(for: input).visibleSelectableTaskIds.isEmpty)
+        input.today = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-12-22"))
+        XCTAssertEqual(cache.state(for: input).plannedBuckets.first?.overdueTargets.map(\.id), ["open"])
+        input.filter = .all
+        input.isMultiSelectMode = true
+        input.selectedTaskIds = ["open"]
+        let grouped = cache.state(for: input)
+        XCTAssertTrue(grouped.isTagGrouped)
+        XCTAssertEqual(grouped.visibleSelectableTaskIds, ["open"])
+        XCTAssertTrue(grouped.allVisibleSelected)
+        input.showCompleted = true
+        XCTAssertEqual(cache.state(for: input).visibleSelectableTaskIds, ["open", "done"])
+        XCTAssertFalse(cache.state(for: input).allVisibleSelected)
+        input.snapshot = TodoUiSnapshot(activeUid: "other")
+        XCTAssertTrue(cache.state(for: input).isEmpty)
+        XCTAssertTrue(cache.state(for: input).currentViewTags.isEmpty)
+    }
+
     func testMyDayDisplayStrategyFilteringAndSuggestions() throws {
         let cal = TodoDateUtils.gregorianCalendar()
         let today = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-12-21", calendar: cal))
@@ -435,6 +504,21 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
             updatedAt: "2026-12-21T01:00:00Z"
         )
         let all = [manualTask, dueTodayTask, overdueTask, futureTask]
+
+        var manualWithFutureDue = futureTask
+        manualWithFutureDue.id = "manual-future"
+        manualWithFutureDue.value.myDayDate = todayKey
+        var oldManualWithDueToday = dueTodayTask
+        oldManualWithDueToday.id = "old-manual"
+        oldManualWithDueToday.value.myDayDate = overdueKey
+        let sameDates = [futureTask, manualWithFutureDue, oldManualWithDueToday, dueTodayTask, overdueTask]
+        for strategy in MyDayDisplayStrategy.allCases {
+            let expected = sameDates.filter { $0.value.matchesMyDayStrategy(strategy, today: today) }
+            XCTAssertEqual(TodoFilter.today.filterTasks(sameDates, today: today, myDayStrategy: strategy), expected)
+            let counts = TodoOverviewCounts(tasks: sameDates, today: today, myDayStrategy: strategy)
+            XCTAssertEqual(counts.today, expected.count)
+            XCTAssertTrue(counts.hasOverdue)
+        }
 
         XCTAssertTrue(TodoDateUtils.isDueToday(todayKey, today: today, calendar: cal))
         XCTAssertFalse(TodoDateUtils.isDueToday(overdueKey, today: today, calendar: cal))

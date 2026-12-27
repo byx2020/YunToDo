@@ -37,39 +37,7 @@ struct MacTodoTaskListView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(MacSettingsNavigation.self) private var settingsNavigation: MacSettingsNavigation?
 
-    private struct PlannedBucket: Identifiable {
-        let horizon: PlannedHorizon
-        let tasks: [TodoTaskItem]
-        let overdueTargets: [TodoTaskItem]
-        var id: PlannedHorizon { horizon }
-    }
-
-    private struct TaskListViewState {
-        let snapshot: TodoUiSnapshot
-        let syncState: SyncUiState
-        let authSnapshot: AuthSnapshot
-        let today: Date
-        let listTitlesById: [String: String]
-        let currentViewTags: [TodoTagCount]
-        let uncategorizedCount: Int
-        let activeTasks: [TodoTaskItem]
-        let completedTasks: [TodoTaskItem]
-        let displayedActive: [TodoTaskItem]
-        let displayedCompleted: [TodoTaskItem]
-        let isTagGrouped: Bool
-        let groupedTagBuckets: [TodoTagGroupBucket<TodoTaskItem>]
-        let plannedBuckets: [PlannedBucket]
-        let todayOverdueTargets: [TodoTaskItem]
-        let isEmpty: Bool
-        let hasBanners: Bool
-        let showListChip: Bool
-        let currentCustomList: TodoListItem?
-        let visibleSelectableTaskIds: [String]
-        let allVisibleSelected: Bool
-        let batchWillComplete: Bool
-        let batchWillAddMyDay: Bool
-        let batchWillMarkImportant: Bool
-    }
+    @State private var listCache = TodoTaskListState.Cache()
 
     private var batchDeleteDialogTitle: String {
         "删除选中的 \(selectedTaskIds.count) 条待办？"
@@ -97,142 +65,25 @@ struct MacTodoTaskListView: View {
         "personal:\(filter.storageKey)"
     }
 
-    private func buildViewState() -> TaskListViewState {
-        let repo = container.repository
-        let snapshot = repo.snapshot
-        let syncState = repo.syncState
-        let authSnapshot = container.authSnapshot
-        let today = Date()
-        let listTitlesById = Dictionary(snapshot.lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
+    private var hasBanners: Bool {
+        !container.repository.syncState.notices.isEmpty || container.authSnapshot.status == .reauthRequired
+    }
 
-        let filteredByRoute = filter.filterTasks(snapshot.tasks, today: today, myDayStrategy: myDayStrategy)
-        let baseFiltered = filteredByRoute.filter { task in
-            TodoSearchHelper.matches(task, query: searchText, listTitles: listTitlesById)
-        }
-        let currentViewTags = TodoTagHelper.tagCountsFromLists(baseFiltered.map(\.value.tags))
-        let uncategorizedCount = baseFiltered.filter {
-            !$0.value.isCompleted && TodoTagHelper.readTaskTags($0.value.tags).isEmpty
-        }.count
-        let filtered: [TodoTaskItem] = {
-            switch tagFilter {
-            case .all:
-                return baseFiltered
-            case .uncategorized:
-                return baseFiltered.filter { TodoTagHelper.readTaskTags($0.value.tags).isEmpty }
-            case .tag(let raw):
-                let tagKey = TodoTagHelper.tagKey(raw)
-                guard !tagKey.isEmpty else { return baseFiltered }
-                return baseFiltered.filter { task in
-                    TodoTagHelper.readTaskTags(task.value.tags).contains {
-                        TodoTagHelper.tagKey($0) == tagKey
-                    }
-                }
-            }
-        }()
-        let activeTasks = sortMode.sortTasks(filtered.filter { !$0.value.isCompleted })
-        let completedTasks = filtered.filter(\.value.isCompleted)
-        let allTasksById = Dictionary(snapshot.tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        let displayedActive = coordinator.lingerStore.displayedActiveTasks(
-            baseActive: activeTasks,
-            allTasksById: allTasksById,
-            plannedHorizon: nil,
-            matchAnyHorizon: true
-        )
-        let displayedCompleted = coordinator.lingerStore.displayedCompletedTasks(baseCompleted: completedTasks)
-        let isTagGrouped = filter != .planned && viewMode == .byTag
-        let groupedTagBuckets: [TodoTagGroupBucket<TodoTaskItem>] = isTagGrouped
-            ? TodoTagHelper.groupTasksByTag(
-                displayedActive,
-                tagsForItem: \.value.tags,
-                tagFilter: tagFilter,
-                searchQuery: searchText
-            )
-            : []
-        let plannedBuckets: [PlannedBucket] = filter == .planned
-            ? PlannedHorizon.allCases.compactMap { horizon in
-                let bucket = activeTasks.filter {
-                    TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today) == horizon
-                }
-                let displayedBucket = coordinator.lingerStore.displayedActiveTasks(
-                    baseActive: bucket,
-                    allTasksById: allTasksById,
-                    plannedHorizon: horizon,
-                    matchAnyHorizon: false
-                )
-                guard !displayedBucket.isEmpty else { return nil }
-                let overdueTargets = horizon == .overdue
-                    ? displayedBucket.filter { !$0.value.isCompleted && !coordinator.lingerStore.contains($0.id) }
-                    : []
-                return PlannedBucket(horizon: horizon, tasks: displayedBucket, overdueTargets: overdueTargets)
-            }
-            : []
-
-        let todayOverdueTargets: [TodoTaskItem] = (filter == .today && myDayStrategy == .includeOverdue)
-            ? activeTasks.filter {
-                !coordinator.lingerStore.contains($0.id)
-                    && TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today) == .overdue
-            }
-            : []
-
-        let hasVisibleActive = filter == .planned ? !plannedBuckets.isEmpty : !displayedActive.isEmpty
-        let isEmpty = !hasVisibleActive && displayedCompleted.isEmpty
-        let hasBanners = !syncState.notices.isEmpty || authSnapshot.status == .reauthRequired
-        let showListChip: Bool = {
-            if case .customList = filter { return false }
-            return true
-        }()
-        let currentCustomList: TodoListItem? = {
-            if case let .customList(listId) = filter {
-                return snapshot.lists.first(where: { $0.id == listId })
-            }
-            return nil
-        }()
-        let visibleSelectableTaskIds: [String] = {
-            var ids: [String] = []
-            if filter == .planned {
-                ids.append(contentsOf: plannedBuckets.flatMap { $0.tasks.map(\.id) })
-            } else if isTagGrouped && !groupedTagBuckets.isEmpty {
-                ids.append(contentsOf: groupedTagBuckets.flatMap { $0.items.map(\.id) })
-            } else {
-                ids.append(contentsOf: displayedActive.map(\.id))
-            }
-            if showCompleted {
-                ids.append(contentsOf: displayedCompleted.map(\.id))
-            }
-            return Array(NSOrderedSet(array: ids)) as? [String] ?? ids
-        }()
-        let allVisibleSelected = !visibleSelectableTaskIds.isEmpty && Set(visibleSelectableTaskIds).isSubset(of: selectedTaskIds)
-        let selectedTaskObjects = snapshot.tasks.filter { selectedTaskIds.contains($0.id) }
-        let batchWillComplete = selectedTaskObjects.contains { !$0.value.isCompleted }
-        let batchWillAddMyDay = selectedTaskObjects.contains { !$0.value.isInMyDay(today: today) }
-        let batchWillMarkImportant = selectedTaskObjects.contains { !$0.value.isImportant }
-
-        return TaskListViewState(
-            snapshot: snapshot,
-            syncState: syncState,
-            authSnapshot: authSnapshot,
-            today: today,
-            listTitlesById: listTitlesById,
-            currentViewTags: currentViewTags,
-            uncategorizedCount: uncategorizedCount,
-            activeTasks: activeTasks,
-            completedTasks: completedTasks,
-            displayedActive: displayedActive,
-            displayedCompleted: displayedCompleted,
-            isTagGrouped: isTagGrouped,
-            groupedTagBuckets: groupedTagBuckets,
-            plannedBuckets: plannedBuckets,
-            todayOverdueTargets: todayOverdueTargets,
-            isEmpty: isEmpty,
-            hasBanners: hasBanners,
-            showListChip: showListChip,
-            currentCustomList: currentCustomList,
-            visibleSelectableTaskIds: visibleSelectableTaskIds,
-            allVisibleSelected: allVisibleSelected,
-            batchWillComplete: batchWillComplete,
-            batchWillAddMyDay: batchWillAddMyDay,
-            batchWillMarkImportant: batchWillMarkImportant
-        )
+    private func buildViewState() -> TodoTaskListState {
+        listCache.state(for: .init(
+            snapshot: container.repository.snapshot,
+            filter: filter,
+            sortMode: sortMode,
+            searchText: searchText,
+            tagFilter: tagFilter,
+            viewMode: viewMode,
+            myDayStrategy: myDayStrategy,
+            today: TodoDateUtils.startOfLocalDay(),
+            lingering: coordinator.lingerStore,
+            isMultiSelectMode: isMultiSelectMode,
+            showCompleted: showCompleted,
+            selectedTaskIds: selectedTaskIds
+        ))
     }
 
     var body: some View {
@@ -241,7 +92,7 @@ struct MacTodoTaskListView: View {
         return applyPresentationModifiers(to: withLifecycle, state: state)
     }
 
-    private func mainContent(_ state: TaskListViewState) -> some View {
+    private func mainContent(_ state: TodoTaskListState) -> some View {
         let showsTagBar = !state.currentViewTags.isEmpty || tagFilter != .all
         return VStack(spacing: 0) {
             if isMultiSelectMode {
@@ -251,8 +102,7 @@ struct MacTodoTaskListView: View {
                     allVisibleSelected: state.allVisibleSelected,
                     batchWillComplete: state.batchWillComplete,
                     batchWillAddMyDay: state.batchWillAddMyDay,
-                    batchWillMarkImportant: state.batchWillMarkImportant,
-                    today: state.today
+                    batchWillMarkImportant: state.batchWillMarkImportant
                 )
             }
 
@@ -267,14 +117,14 @@ struct MacTodoTaskListView: View {
         }
     }
 
-    private func taskListView(_ state: TaskListViewState, showsTagBar: Bool) -> some View {
+    private func taskListView(_ state: TodoTaskListState, showsTagBar: Bool) -> some View {
         List(selection: $selection) {
             taskListSections(state)
         }
         .macTaskListStyle(showsTagBar: showsTagBar)
         .focused($isTaskListFocused)
         .overlay {
-            if state.isEmpty && !state.hasBanners {
+            if state.isEmpty && !hasBanners {
                 emptyState
             }
         }
@@ -291,12 +141,12 @@ struct MacTodoTaskListView: View {
     }
 
     @ViewBuilder
-    private func taskListSections(_ state: TaskListViewState) -> some View {
-        if state.hasBanners {
+    private func taskListSections(_ state: TodoTaskListState) -> some View {
+        if hasBanners {
             Section {
                 bannersSection(
-                    authSnapshot: state.authSnapshot,
-                    syncState: state.syncState
+                    authSnapshot: container.authSnapshot,
+                    syncState: container.repository.syncState
                 )
                 .listRowSeparator(.hidden)
             }
@@ -328,7 +178,7 @@ struct MacTodoTaskListView: View {
         }
 
         if state.isEmpty {
-            if state.hasBanners {
+            if hasBanners {
                 emptyState
                     .padding(.vertical, 28)
                     .listRowSeparator(.hidden)
@@ -378,7 +228,7 @@ struct MacTodoTaskListView: View {
     }
 
     @ToolbarContentBuilder
-    private func listToolbar(_ state: TaskListViewState) -> some ToolbarContent {
+    private func listToolbar(_ state: TodoTaskListState) -> some ToolbarContent {
         let repo = container.repository
         ToolbarItemGroup(placement: .primaryAction) {
             if filter == .today {
@@ -414,7 +264,7 @@ struct MacTodoTaskListView: View {
                 .accessibilityIdentifier("mac_myday_strategy_menu")
             }
 
-            if !state.visibleSelectableTaskIds.isEmpty || isMultiSelectMode {
+            if state.hasSelectableTasks || isMultiSelectMode {
                 Button {
                     if isMultiSelectMode {
                         exitMultiSelect()
@@ -435,7 +285,7 @@ struct MacTodoTaskListView: View {
                         .accessibilityIdentifier("mac_add_existing_button")
                     Divider()
                     Button("重命名清单") { onRenameList(currentCustomList) }
-                    if state.authSnapshot.status == .authenticated {
+                    if container.authSnapshot.status == .authenticated {
                         Button("复制为共享清单…") { onCopyListToShared(currentCustomList) }
                     }
                     Divider()
@@ -470,8 +320,8 @@ struct MacTodoTaskListView: View {
             }
             .help("排序方式：\(sortMode.label)")
 
-            if state.authSnapshot.status == .authenticated,
-               let issue = MacSyncIssue(offline: container.isOffline, state: state.syncState, snapshot: state.snapshot) {
+            if container.authSnapshot.status == .authenticated,
+               let issue = MacSyncIssue(offline: container.isOffline, state: container.repository.syncState, snapshot: state.snapshot) {
                 MacSyncStatusButton(issue: issue, pendingCount: state.snapshot.pendingMutationCount) {
                     Task { await container.syncNow() }
                 }
@@ -487,7 +337,7 @@ struct MacTodoTaskListView: View {
         }
     }
 
-    private func applyLifecycleModifiers<Content: View>(to content: Content, state: TaskListViewState) -> some View {
+    private func applyLifecycleModifiers<Content: View>(to content: Content, state: TodoTaskListState) -> some View {
         content
             .onChange(of: quickAddFocusTrigger) { _, _ in
                 isQuickAddFocused = true
@@ -531,7 +381,7 @@ struct MacTodoTaskListView: View {
             }
     }
 
-    private func applyPresentationModifiers<Content: View>(to content: Content, state: TaskListViewState) -> some View {
+    private func applyPresentationModifiers<Content: View>(to content: Content, state: TodoTaskListState) -> some View {
         let repo = container.repository
         return content
             .confirmationDialog(
@@ -598,8 +448,7 @@ struct MacTodoTaskListView: View {
         allVisibleSelected: Bool,
         batchWillComplete: Bool,
         batchWillAddMyDay: Bool,
-        batchWillMarkImportant: Bool,
-        today: Date
+        batchWillMarkImportant: Bool
     ) -> some View {
         let repo = container.repository
         HStack(spacing: 8) {
@@ -624,7 +473,7 @@ struct MacTodoTaskListView: View {
                 let targetCompleted = batchWillComplete
                 isBatchActionRunning = true
                 Task {
-                    let count = await repo.batchSetTasksCompletedAsync(taskIds: ids, completed: targetCompleted, today: today)
+                    let count = await repo.batchSetTasksCompletedAsync(taskIds: ids, completed: targetCompleted)
                     isBatchActionRunning = false
                     if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
                     exitMultiSelect()
@@ -674,7 +523,7 @@ struct MacTodoTaskListView: View {
                 let targetMyDay = batchWillAddMyDay
                 isBatchActionRunning = true
                 Task {
-                    let count = await repo.batchSetTasksMyDayAsync(taskIds: ids, inMyDay: targetMyDay, today: today)
+                    let count = await repo.batchSetTasksMyDayAsync(taskIds: ids, inMyDay: targetMyDay)
                     isBatchActionRunning = false
                     if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
                     exitMultiSelect()
@@ -767,7 +616,7 @@ struct MacTodoTaskListView: View {
 
     @ViewBuilder
     private func plannedBucketSection(
-        _ bucket: PlannedBucket,
+        _ bucket: TodoTaskListState.PlannedBucket,
         listTitlesById: [String: String],
         showListChip: Bool,
         deferredTaskErrors: [String: String]
@@ -966,7 +815,6 @@ struct MacTodoTaskListView: View {
             quickAddTitle,
             presetTags: selectedTag.map { [$0] } ?? []
         )
-        let allWorkspaceTags = TodoTagHelper.availableTags(from: container.repository.snapshot.tasks)
         let trailingQuery = TodoTagHelper.detectTrailingTagQuery(quickAddTitle)
         let prefixTags = trailingQuery.map {
             TodoTagHelper.parseQuickAddTags(String(quickAddTitle[..<$0.tokenRange.lowerBound])).tags
@@ -975,7 +823,7 @@ struct MacTodoTaskListView: View {
             guard isQuickAddFocused, let trailingQuery else { return [] }
             return TodoTagHelper.autocompleteCandidates(
                 query: trailingQuery.query,
-                existingTags: allWorkspaceTags,
+                existingTags: TodoTagHelper.availableTags(from: container.repository.snapshot.tasks),
                 excludeTags: prefixTags
             )
         }()
@@ -1238,15 +1086,13 @@ struct MacTodoTaskListView: View {
         }
         .padding(.vertical, 5)
         .contentShape(Rectangle())
-        .onTapGesture {
-            if isMultiSelectMode {
-                if isSelectedForBatch {
-                    selectedTaskIds.remove(task.id)
-                } else {
-                    selectedTaskIds.insert(task.id)
-                }
+        .gesture(TapGesture().onEnded {
+            if isSelectedForBatch {
+                selectedTaskIds.remove(task.id)
+            } else {
+                selectedTaskIds.insert(task.id)
             }
-        }
+        }, isEnabled: isMultiSelectMode)
         .modifier(MacTaskRowHighlight(
             selected: isMultiSelectMode ? isSelectedForBatch : (selection == .personalTask(task.id)),
             focused: isTaskListFocused
