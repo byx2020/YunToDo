@@ -86,6 +86,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -142,6 +143,7 @@ import `fun`.yunle.todo.data.GuestMigrationOutcome
 import `fun`.yunle.todo.data.SyncUiState
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
+import `fun`.yunle.todo.data.TodoUiSnapshot
 import `fun`.yunle.todo.data.sync.TodoAttachmentManager
 import `fun`.yunle.todo.data.model.ListGroupPreferences
 import `fun`.yunle.todo.data.model.MyDayDisplayMode
@@ -211,6 +213,7 @@ enum class TodoSortMode(val key: String, val label: String) {
 @Composable
 fun TodoHomeScreen(
     repository: TodoRepository,
+    snapshotState: State<TodoUiSnapshot>,
     authManager: TodoAuthManager,
     sharedListsRepository: SharedListsRepository? = null,
     attachmentManager: TodoAttachmentManager? = null,
@@ -228,7 +231,7 @@ fun TodoHomeScreen(
     onSyncNow: () -> Unit = {},
     onSignOut: () -> Unit = {},
 ) {
-    val snapshot by repository.snapshot.collectAsState()
+    val snapshot by snapshotState
     val syncState by repository.syncState.collectAsState()
     val authSnapshot by authManager.snapshot.collectAsState()
     val guestMigrationPromptState = remember(pendingGuestMigrationPrompt) {
@@ -1370,43 +1373,50 @@ fun TodoHomeScreen(
 
         val editingTask = editingTaskId?.let { id -> snapshot.tasks.firstOrNull { it.id == id } }
         if (editingTask != null) {
-            val activeAuthUid = authSnapshot.uid
-            val activeAuthSessionId = authSnapshot.sessionId
-            val canUploadAttachments = attachmentManager != null &&
-                authSnapshot.status == AuthStatus.AUTHENTICATED &&
-                !activeAuthUid.isNullOrBlank() &&
-                snapshot.activeUid == activeAuthUid
-            TaskDetailSheet(
+            val sheetUid = snapshot.activeUid
+            key(editingTask.id, sheetUid) {
+                val activeAuthUid = authSnapshot.uid
+                val activeAuthSessionId = authSnapshot.sessionId
+                val canUploadAttachments = attachmentManager != null &&
+                    authSnapshot.status == AuthStatus.AUTHENTICATED &&
+                    !activeAuthUid.isNullOrBlank() &&
+                    snapshot.activeUid == activeAuthUid
+                TaskDetailSheet(
                 task = editingTask,
                 lists = snapshot.lists,
                 availableTags = availableTags,
                 onDismiss = { editingTaskId = null },
                 onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
-                    val saved = repository.updateTask(
-                        taskId = editingTask.id,
-                        title = title,
-                        completed = completed,
-                        important = important,
-                        listId = listId,
-                        dueDateKey = dueDateKey,
-                        reminderDateTime = reminderDateTime,
-                        isReminderOn = isReminderOn,
-                        recurrence = recurrence,
-                        myDayDate = myDayDate,
-                        tags = tags,
-                        noteText = noteText,
-                        checklistItems = checklistItems,
-                        checklistChanges = checklistChanges,
-                    )
-                    if (saved != null) {
-                        editingTaskId = null
-                        null
+                    if (repository.activeUid != sheetUid) {
+                        "账号会话已切换，已取消保存"
                     } else {
-                        "保存失败：待办内容超出 64 KB 限制或已被删除，请精简后重试"
+                        val saved = repository.updateTask(
+                            taskId = editingTask.id,
+                            title = title,
+                            completed = completed,
+                            important = important,
+                            listId = listId,
+                            dueDateKey = dueDateKey,
+                            reminderDateTime = reminderDateTime,
+                            isReminderOn = isReminderOn,
+                            recurrence = recurrence,
+                            myDayDate = myDayDate,
+                            tags = tags,
+                            noteText = noteText,
+                            checklistItems = checklistItems,
+                            checklistChanges = checklistChanges,
+                        )
+                        if (saved != null) {
+                            null
+                        } else {
+                            "保存失败：待办内容超出 64 KB 限制或已被删除，请精简后重试"
+                        }
                     }
                 },
                 onDelete = {
-                    repository.deleteTask(editingTask.id)
+                    if (repository.activeUid == sheetUid) {
+                        repository.deleteTask(editingTask.id)
+                    }
                     editingTaskId = null
                 },
                 attachmentManager = attachmentManager,
@@ -1518,7 +1528,8 @@ fun TodoHomeScreen(
                 } else {
                     null
                 },
-            )
+                )
+            }
         }
 
         if (showMyDaySuggestions) {

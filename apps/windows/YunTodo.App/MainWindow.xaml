@@ -1121,7 +1121,9 @@
                                         <FontIcon Glyph="&#xE8EC;" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                         <TextBlock Text="标签" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </StackPanel>
-                                    <StackPanel x:Name="InspectorTagsPreviewPanel" Orientation="Horizontal" Spacing="6" Visibility="Collapsed" />
+                                    <ScrollViewer x:Name="InspectorTagsPreview" HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Enabled" VerticalScrollMode="Disabled" Visibility="Collapsed">
+                                        <StackPanel Orientation="Horizontal" Spacing="6" />
+                                    </ScrollViewer>
                                     <TextBox x:Name="InspectorTagsBox" PlaceholderText="输入标签（逗号分隔，例如 工作, 重要事项）" TextChanged="OnInspectorTagsBoxTextChanged" />
                                 </StackPanel>
                             </Border>
@@ -1302,7 +1304,9 @@
                                         <FontIcon Glyph="&#xE8EC;" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                         <TextBlock Text="标签" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </StackPanel>
-                                    <StackPanel x:Name="SharedTagsPreviewPanel" Orientation="Horizontal" Spacing="6" Visibility="Collapsed" />
+                                    <ScrollViewer x:Name="SharedTagsPreview" HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Enabled" VerticalScrollMode="Disabled" Visibility="Collapsed">
+                                        <StackPanel Orientation="Horizontal" Spacing="6" />
+                                    </ScrollViewer>
                                     <TextBox x:Name="SharedTagsBox" PlaceholderText="输入标签（逗号分隔，例如 协作, 里程碑）" TextChanged="OnSharedTagsBoxTextChanged" />
                                 </StackPanel>
                             </Border>
@@ -1323,15 +1327,17 @@
                     <!-- Sticky Inspector Footer -->
                     <Border Grid.Row="2" Padding="12,10" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
                         <Grid>
-                            <Grid x:Name="InspectorFooterPanel" ColumnDefinitions="*,Auto" ColumnSpacing="8" Visibility="Collapsed">
-                                <Button Grid.Column="0" Content="保存修改" Style="{ThemeResource AccentButtonStyle}" HorizontalAlignment="Stretch" CornerRadius="6" Click="OnSaveInspectorClick" />
-                                <Button Grid.Column="1" Style="{StaticResource SubtleIconButtonStyle}" Width="34" Height="34" ToolTipService.ToolTip="删除待办" Click="OnDeleteInspectorClick">
+                            <Grid x:Name="InspectorFooterPanel" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Visibility="Collapsed">
+                                <TextBlock x:Name="InspectorAutoSaveStatusText" Grid.Column="0" Text="修改自动保存" VerticalAlignment="Center" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Button x:Name="InspectorRetryBtn" Grid.Column="1" Content="重试" Padding="8,4" CornerRadius="6" Visibility="Collapsed" Click="OnRetryPersonalInspectorSaveClick" />
+                                <Button Grid.Column="2" Style="{StaticResource SubtleIconButtonStyle}" Width="34" Height="34" ToolTipService.ToolTip="删除待办" Click="OnDeleteInspectorClick">
                                     <FontIcon Glyph="&#xE74D;" FontSize="14" />
                                 </Button>
                             </Grid>
-                            <Grid x:Name="SharedInspectorFooterPanel" ColumnDefinitions="*,Auto" ColumnSpacing="8" Visibility="Collapsed">
-                                <Button Grid.Column="0" Content="保存到共享清单" Style="{ThemeResource AccentButtonStyle}" HorizontalAlignment="Stretch" CornerRadius="6" Click="OnSaveSharedInspectorClick" />
-                                <Button x:Name="SharedInspectorDeleteBtn" Grid.Column="1" Style="{StaticResource SubtleIconButtonStyle}" Width="34" Height="34" ToolTipService.ToolTip="删除共享待办" Click="OnDeleteSharedInspectorClick">
+                            <Grid x:Name="SharedInspectorFooterPanel" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Visibility="Collapsed">
+                                <TextBlock x:Name="SharedInspectorAutoSaveStatusText" Grid.Column="0" Text="修改自动保存" VerticalAlignment="Center" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Button x:Name="SharedInspectorRetryBtn" Grid.Column="1" Content="重试" Padding="8,4" CornerRadius="6" Visibility="Collapsed" Click="OnRetrySharedInspectorSaveClick" />
+                                <Button x:Name="SharedInspectorDeleteBtn" Grid.Column="2" Style="{StaticResource SubtleIconButtonStyle}" Width="34" Height="34" ToolTipService.ToolTip="删除共享待办" Click="OnDeleteSharedInspectorClick">
                                     <FontIcon Glyph="&#xE74D;" FontSize="14" />
                                 </Button>
                             </Grid>
