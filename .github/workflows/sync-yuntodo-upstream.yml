@@ -185,12 +185,46 @@ jobs:
           git config user.email "yuntodo-updater[bot]@users.noreply.github.com"
 
           if ! git merge --no-ff --no-commit "${TARGET_COMMIT}"; then
-            echo "::error title=Automatic merge conflict::上游变更与 YunToDo 本地修改发生冲突，已中止合并且未推送；请手动处理后重试。" >&2
-            echo "Conflicted files:"
-            git diff --name-only --diff-filter=U || true
-            git status --short || true
-            git merge --abort || true
-            exit 1
+            mapfile -t conflicts < <(git diff --name-only --diff-filter=U)
+            if [ "${#conflicts[@]}" -eq 0 ]; then
+              echo "::error title=Automatic merge failed::git merge 失败且未发现冲突文件，已中止合并且未推送。" >&2
+              git status --short || true
+              git merge --abort || true
+              exit 1
+            fi
+
+            non_workflow_conflicts=()
+            for f in "${conflicts[@]}"; do
+              case "${f}" in
+                .github/workflows/*) ;;
+                *) non_workflow_conflicts+=("${f}") ;;
+              esac
+            done
+
+            if [ "${#non_workflow_conflicts[@]}" -gt 0 ]; then
+              echo "::error title=Automatic merge conflict::上游变更与 YunToDo 本地修改发生冲突，已中止合并且未推送；请手动处理后重试。" >&2
+              echo "Conflicted files:"
+              printf '%s\n' "${conflicts[@]}" || true
+              git status --short || true
+              git merge --abort || true
+              exit 1
+            fi
+
+            # Workflow files are always kept at the fork's HEAD version. A
+            # conflict confined to .github/workflows/** is therefore expected
+            # when upstream edits a workflow that the fork never took updates
+            # from; resolve those paths in favour of HEAD and keep merging.
+            echo "Conflicts limited to .github/workflows/**; keeping fork workflow files and continuing merge:"
+            printf '  %s\n' "${conflicts[@]}"
+            git checkout HEAD -- .github/workflows
+            git add -A -- .github/workflows
+            remaining="$(git diff --name-only --diff-filter=U)"
+            if [ -n "${remaining}" ]; then
+              echo "::error title=Workflow conflict resolution failed::保留 fork 工作流后仍存在未解决的冲突，已中止同步。" >&2
+              printf '%s\n' "${remaining}" >&2
+              git merge --abort || true
+              exit 1
+            fi
           fi
 
           # GITHUB_TOKEN pushes cannot add/modify/delete workflow files.
