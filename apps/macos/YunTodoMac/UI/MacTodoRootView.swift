@@ -4,7 +4,6 @@ struct MacTodoRootView: View {
     @Bindable var container: TodoAppContainer
 
     @State private var activeRoute: WorkspaceRoute
-    @State private var sortMode: TodoSortMode = .default
     @State private var columns: NavigationSplitViewVisibility = .all
     @State private var pendingStartupSharedListId: String?
     @State private var suppressNextRouteSaveKey: String? = nil
@@ -101,9 +100,6 @@ struct MacTodoRootView: View {
                         uid: uid,
                         sessionId: container.authSnapshot.sessionId
                     )
-                },
-                onAssignListGroup: { list, group in
-                    _ = repo.setListGroup(listId: list.id, group: group)
                 },
                 onRequestNewGroupForList: { list in
                     assigningNewGroupList = list
@@ -370,8 +366,13 @@ struct MacTodoRootView: View {
 
         return workspaceWithDialogs
         .onChange(of: activeRoute) { _, route in
-            selection = nil
-            setInspectorPresented(false)
+            if case .shared(let listId) = route,
+               case .sharedTask(let selectedList, _) = selection, listId == selectedList {
+                setInspectorPresented(true)
+            } else {
+                selection = nil
+                setInspectorPresented(false)
+            }
             let key = route.storageKey
             if suppressNextRouteSaveKey == key {
                 suppressNextRouteSaveKey = nil
@@ -383,6 +384,27 @@ struct MacTodoRootView: View {
         }
         .onChange(of: selection) { _, next in
             setInspectorPresented(next != nil)
+        }
+        .alert("无法打开共享待办", isPresented: Binding(
+            get: { container.sharedLinkError != nil },
+            set: { if !$0 { container.sharedLinkError = nil } }
+        )) {
+            Button("确定", role: .cancel) { container.sharedLinkError = nil }
+        } message: {
+            Text(container.sharedLinkError ?? "")
+        }
+        .onChange(of: container.sharedListsStore.removedListNotice, initial: true) { _, notice in
+            guard let notice else { return }
+            container.sharedLinkError = notice
+            container.sharedListsStore.clearRemovedListNotice()
+        }
+        .onChange(of: container.pendingSharedTaskLink, initial: true) { _, link in
+            guard let link else { return }
+            pendingStartupSharedListId = nil
+            activeRoute = .shared(link.listId)
+            selection = .sharedTask(listId: link.listId, taskId: link.taskId)
+            setInspectorPresented(true)
+            container.pendingSharedTaskLink = nil
         }
         .onChange(of: container.pendingDeepLinkTaskId, initial: true) { _, taskId in
             guard let taskId else { return }
@@ -510,7 +532,6 @@ struct MacTodoRootView: View {
                 filter: filter,
                 container: container,
                 selection: $selection,
-                sortMode: $sortMode,
                 searchText: $searchText,
                 onToggleInspector: toggleInspector,
                 quickAddFocusTrigger: quickAddFocusTrigger,

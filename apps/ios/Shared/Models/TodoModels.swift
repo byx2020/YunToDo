@@ -38,6 +38,136 @@ nonisolated struct TodoDateTime: Equatable, Hashable, Sendable {
     var timeZone: String?
 }
 
+nonisolated struct TodoReminderEntry: Equatable, Hashable, Sendable, Identifiable {
+    nonisolated static let primaryId = "primary"
+    nonisolated static let maxPerTask = 5
+
+    var id: String
+    var dateTime: String
+    var timeZone: String?
+
+    var asDateTime: TodoDateTime {
+        TodoDateTime(dateTime: dateTime, timeZone: timeZone)
+    }
+}
+
+nonisolated enum TodoReminderNormalizer {
+    struct NormalizedResult: Equatable, Sendable {
+        var isReminderOn: Bool
+        var primary: TodoDateTime?
+        var additional: [TodoReminderEntry]
+    }
+
+    static func effectiveReminders(
+        isReminderOn: Bool,
+        reminderDateTime: TodoDateTime?,
+        additionalReminders: [TodoReminderEntry]
+    ) -> [TodoReminderEntry] {
+        guard isReminderOn else { return [] }
+        var candidates: [(entry: TodoReminderEntry, order: Int, instant: Date?, fallbackKey: String)] = []
+        var order = 0
+
+        if let reminderDateTime {
+            let dt = reminderDateTime.dateTime.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !dt.isEmpty {
+                let tz = reminderDateTime.timeZone?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                let parsed = TodoDateUtils.parseLocalDateTime(TodoDateTime(dateTime: dt, timeZone: tz))
+                candidates.append((
+                    TodoReminderEntry(id: TodoReminderEntry.primaryId, dateTime: dt, timeZone: tz),
+                    order,
+                    parsed,
+                    "\(dt)|\(tz ?? "")"
+                ))
+                order += 1
+            }
+        }
+
+        for raw in additionalReminders {
+            let dt = raw.dateTime.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !dt.isEmpty else { continue }
+            let tz = raw.timeZone?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            let trimmedId = raw.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = (!trimmedId.isEmpty && trimmedId.lowercased() != TodoReminderEntry.primaryId)
+                ? trimmedId
+                : "rem-\(order + 1)"
+            let parsed = TodoDateUtils.parseLocalDateTime(TodoDateTime(dateTime: dt, timeZone: tz))
+            candidates.append((
+                TodoReminderEntry(id: id, dateTime: dt, timeZone: tz),
+                order,
+                parsed,
+                "\(dt)|\(tz ?? "")"
+            ))
+            order += 1
+        }
+
+        return dedupAndSort(candidates).prefix(TodoReminderEntry.maxPerTask).map(\.entry)
+    }
+
+    static func normalize(_ entries: [TodoReminderEntry]) -> NormalizedResult {
+        var candidates: [(entry: TodoReminderEntry, order: Int, instant: Date?, fallbackKey: String)] = []
+        var order = 0
+        for raw in entries {
+            let dt = raw.dateTime.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !dt.isEmpty else { continue }
+            let tz = raw.timeZone?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            let trimmedId = raw.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsed = TodoDateUtils.parseLocalDateTime(TodoDateTime(dateTime: dt, timeZone: tz))
+            candidates.append((
+                TodoReminderEntry(id: trimmedId, dateTime: dt, timeZone: tz),
+                order,
+                parsed,
+                "\(dt)|\(tz ?? "")"
+            ))
+            order += 1
+        }
+
+        let ordered = Array(dedupAndSort(candidates).prefix(TodoReminderEntry.maxPerTask))
+        guard let first = ordered.first else {
+            return NormalizedResult(isReminderOn: false, primary: nil, additional: [])
+        }
+        let primary = TodoDateTime(dateTime: first.entry.dateTime, timeZone: first.entry.timeZone)
+        if ordered.count == 1 {
+            return NormalizedResult(isReminderOn: true, primary: primary, additional: [])
+        }
+
+        var usedIds = Set<String>([TodoReminderEntry.primaryId])
+        let additional = ordered.dropFirst().map { item -> TodoReminderEntry in
+            var id = item.entry.id
+            if id.isEmpty || id.lowercased() == TodoReminderEntry.primaryId || usedIds.contains(id) || id.unicodeScalars.count > 64 {
+                id = UUID().uuidString.lowercased()
+            }
+            usedIds.insert(id)
+            return TodoReminderEntry(id: id, dateTime: item.entry.dateTime, timeZone: item.entry.timeZone)
+        }
+        return NormalizedResult(isReminderOn: true, primary: primary, additional: additional)
+    }
+
+    private static func dedupAndSort(
+        _ candidates: [(entry: TodoReminderEntry, order: Int, instant: Date?, fallbackKey: String)]
+    ) -> [(entry: TodoReminderEntry, order: Int, instant: Date?, fallbackKey: String)] {
+        var seenInstants = Set<Int64>()
+        var seenFallback = Set<String>()
+        var deduped: [(entry: TodoReminderEntry, order: Int, instant: Date?, fallbackKey: String)] = []
+        for item in candidates {
+            if let instant = item.instant {
+                let bucketMs = Int64((instant.timeIntervalSince1970 * 1000.0).rounded())
+                if !seenInstants.insert(bucketMs).inserted { continue }
+            } else {
+                if !seenFallback.insert(item.fallbackKey).inserted { continue }
+            }
+            deduped.append(item)
+        }
+        return deduped.sorted { lhs, rhs in
+            switch (lhs.instant, rhs.instant) {
+            case let (l?, r?) where l != r: return l < r
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return lhs.order < rhs.order
+            }
+        }
+    }
+}
+
 nonisolated struct TodoBody: Equatable, Hashable, Sendable {
     var content: String
     var contentType: String
@@ -675,14 +805,13 @@ nonisolated enum TodoTagHelper {
     ) -> [TodoTagGroupBucket<Item>] {
         let pinned = normalizeGroupTags(groupTags)
         var pinnedKeys: [String] = []
-        var bucketOrder: [String] = []
+        var unpinnedKeys: [String] = []
         var bucketMap: [String: TodoTagGroupBucket<Item>] = [:]
 
         for tag in pinned {
             let key = tagKey(tag)
             guard !key.isEmpty, bucketMap[key] == nil else { continue }
             pinnedKeys.append(key)
-            bucketOrder.append(key)
             bucketMap[key] = TodoTagGroupBucket(
                 id: "tag:\(key)",
                 label: tag,
@@ -712,7 +841,7 @@ nonisolated enum TodoTagHelper {
             let firstTag = cleanTags[0]
             let firstKey = tagKey(firstTag)
             if bucketMap[firstKey] == nil {
-                bucketOrder.append(firstKey)
+                unpinnedKeys.append(firstKey)
                 bucketMap[firstKey] = TodoTagGroupBucket(
                     id: "tag:\(firstKey)",
                     label: firstTag,
@@ -726,6 +855,12 @@ nonisolated enum TodoTagHelper {
         }
 
         let hasSearch = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // Preserve the explicit pinned order, independent of the newest task.
+        let bucketOrder = pinnedKeys + unpinnedKeys.sorted { left, right in
+            let a = presetColorAliases[left] ?? Int.max
+            let b = presetColorAliases[right] ?? Int.max
+            return a == b ? left.utf16.lexicographicallyPrecedes(right.utf16) : a < b
+        }
         var result: [TodoTagGroupBucket<Item>] = []
         if tagFilter == .all && !hasSearch {
             for key in bucketOrder {
@@ -771,6 +906,7 @@ nonisolated struct TodoTaskValue: Equatable, Hashable, Sendable {
     var completedDateTime: TodoDateTime?
     var reminderDateTime: TodoDateTime?
     var isReminderOn: Bool = false
+    var additionalReminders: [TodoReminderEntry] = []
     var recurrence: TodoRecurrence?
     var myDayDate: String?
     var tags: [String] = []
@@ -780,6 +916,18 @@ nonisolated struct TodoTaskValue: Equatable, Hashable, Sendable {
     var sortOrder: Double? = nil
     var hasNote: Bool = false
     var rawJson: String
+
+    var effectiveReminders: [TodoReminderEntry] {
+        TodoReminderNormalizer.effectiveReminders(
+            isReminderOn: isReminderOn,
+            reminderDateTime: reminderDateTime,
+            additionalReminders: additionalReminders
+        )
+    }
+
+    var hasActiveReminder: Bool {
+        !effectiveReminders.isEmpty
+    }
 
     var isCompleted: Bool { status == .completed }
     var isImportant: Bool { importance == .high }
@@ -803,11 +951,21 @@ nonisolated struct TodoTaskValue: Equatable, Hashable, Sendable {
         return myDayDate == TodoDateUtils.todayKey(today: today)
     }
 
+    func isCompletedToday(today: Date = Date(), calendar: Calendar? = nil) -> Bool {
+        guard isCompleted, let completedAt = TodoDateUtils.parseCompletedDateTime(completedDateTime) else {
+            return false
+        }
+        let cal = calendar ?? TodoDateUtils.gregorianCalendar()
+        return TodoDateUtils.dateKey(from: completedAt, calendar: cal) == TodoDateUtils.todayKey(today: today, calendar: cal)
+    }
+
     func matchesMyDayStrategy(_ strategy: MyDayDisplayStrategy, today: Date = Date()) -> Bool {
         if isInMyDay(today: today) { return true }
         switch strategy {
         case .includeOverdue:
-            return TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today: today)
+            if TodoDateUtils.isDueToday(dueDateKey, today: today) { return true }
+            guard TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today: today) else { return false }
+            return !isCompleted || isCompletedToday(today: today)
         case .todayOnly:
             return TodoDateUtils.isDueToday(dueDateKey, today: today)
         case .manualOnly:
@@ -828,6 +986,7 @@ nonisolated struct TodoRecord: Equatable, Hashable, Sendable {
     var createdAt: String? = nil
     var updatedAt: String
     var deletedAt: String?
+    var lastActivityAt: String? = nil
 }
 
 nonisolated struct QueuedMutation: Equatable, Hashable, Sendable {
@@ -893,6 +1052,7 @@ nonisolated struct TodoTaskItem: Equatable, Hashable, Sendable, Identifiable {
     var value: TodoTaskValue
     var createdAt: String? = nil
     var updatedAt: String
+    var lastActivityAt: String? = nil
 }
 
 nonisolated enum OptionalPatch<T: Sendable>: Sendable {
@@ -1141,7 +1301,7 @@ nonisolated enum TodoSortMode: String, CaseIterable, Sendable {
         case .manual: return "自定义排序"
         case .dueDate: return "按截止日期"
         case .importance: return "按重要性"
-        case .updated: return "按最近更新"
+        case .updated: return "最近更新"
         case .created: return "按创建时间"
         }
     }

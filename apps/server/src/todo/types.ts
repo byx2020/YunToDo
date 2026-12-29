@@ -18,12 +18,26 @@ export interface TodoListValue {
   [key: string]: unknown
 }
 
+export interface TodoDateTime {
+  dateTime: string
+  timeZone?: string
+}
+
+export interface TodoReminderEntry {
+  id: string
+  dateTime: string
+  timeZone?: string
+}
+
 export interface TodoTaskValue {
   title: string
   status: TodoStatus
   listId?: string
   sortOrder?: number
   tags?: string[]
+  isReminderOn?: boolean
+  reminderDateTime?: TodoDateTime
+  additionalReminders?: TodoReminderEntry[]
   [key: string]: unknown
 }
 
@@ -33,6 +47,7 @@ export interface TodoRecord {
   version: number
   value: TodoListValue | TodoTaskValue | null
   createdAt: string | null
+  lastActivityAt?: string
   updatedAt: string
   deletedAt: string | null
 }
@@ -53,6 +68,7 @@ export interface ValidatedMutationInput {
   removeGroup: boolean
   webListGroupMode?: 'preserve' | 'remove'
   listId: string | null
+  patchHash?: string
   requestHash: string
   preserveGroupWhenOmitted: boolean
 }
@@ -78,6 +94,7 @@ export interface ValidatedImportRecord {
   requestHash: string
   createdAt?: string | null
   updatedAt?: string | null
+  lastActivityAt?: string | null
 }
 
 export interface TodoTimestampRepairItem {
@@ -93,7 +110,7 @@ export interface TodoTimestampRepairResult {
 }
 
 export type MutationApplyResult
-  = | { status: 'ok', record: TodoRecord }
+  = | { status: 'ok', record: TodoRecord, replayed?: boolean }
     | { status: 'conflict', error: 'version_conflict' | 'mutation_reused' | 'list_not_found' | 'list_not_empty', record?: TodoRecord | null }
     | { status: 'limit_exceeded', limit: number }
 

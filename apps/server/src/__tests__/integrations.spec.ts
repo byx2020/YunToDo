@@ -27,7 +27,11 @@ const MIGRATION_0012 = readFileSync(
   fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
   'utf8',
 )
-const FULL_MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0012}`
+const MIGRATION_0013 = readFileSync(
+  fileURLToPath(new URL('../../migrations/0013_todo_last_activity.sql', import.meta.url).href),
+  'utf8',
+)
+const FULL_MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0012}\n\n${MIGRATION_0013}`
 
 function makeIntegrationTestApp(
   driver: 'node-sqlite' | 'd1',
@@ -171,6 +175,34 @@ describe('integration secret crypto & summary helpers', () => {
         updatedAt: '2026-12-07T04:00:00Z',
         deletedAt: null,
       },
+      {
+        id: '22222222-2222-4222-8222-222222222225',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '历史已完成逾期任务',
+          status: 'completed',
+          dueDateTime: { dateTime: '2026-12-01T00:00:00.0000000', timeZone: 'UTC' },
+          completedDateTime: { dateTime: '2026-12-02T00:00:00.0000000', timeZone: 'UTC' },
+        },
+        createdAt: null,
+        updatedAt: '2026-12-02T00:00:00Z',
+        deletedAt: null,
+      },
+      {
+        id: '22222222-2222-4222-8222-222222222226',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '今日完成逾期任务',
+          status: 'completed',
+          dueDateTime: { dateTime: '2026-12-05T00:00:00.0000000', timeZone: 'UTC' },
+          completedDateTime: { dateTime: '2026-12-07T00:30:00.000Z', timeZone: 'UTC' },
+        },
+        createdAt: null,
+        updatedAt: '2026-12-07T00:30:00Z',
+        deletedAt: null,
+      },
     ]
 
     const todayCard = buildTodoCardSummary(records, {
@@ -180,7 +212,7 @@ describe('integration secret crypto & summary helpers', () => {
     }, now)
     expect(todayCard.title).toBe('我的一天 (2)')
     expect(todayCard.message).toBe('★ 高优逾期任务 [逾期]\n… 还有 1 项')
-    expect(todayCard.signature).toBe('云待办 · 1/3 · 09:05')
+    expect(todayCard.signature).toBe('云待办 · 2/4 · 09:05')
 
     const listCard = buildTodoCardSummary(records, {
       scope: 'list',

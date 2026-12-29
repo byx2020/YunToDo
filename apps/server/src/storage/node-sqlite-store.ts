@@ -58,6 +58,7 @@ import {
   StoreUnavailableError,
 } from '../todo/store.js'
 import { canonicalJsonStringify, measurePgJsonbTextBytes } from '../todo/validation.js'
+import { decodePatchReceipt, patchReceiptQuery } from './patch-receipt.js'
 import { createNodeSqliteSharedStore } from './shared-sqlite-store.js'
 import {
   appendAttachmentToTaskValue,
@@ -71,6 +72,7 @@ import {
   mapMicrosoftOAuthStateRow,
   mapTodoRow,
   mapUserRow,
+  NEXT_TASK_ACTIVITY_SQL,
   PRUNE_TODO_MUTATIONS_SQL,
   removeAttachmentFromTaskValue,
   resolveImportRecordTimestamps,
@@ -169,7 +171,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           ? Number(cursorBigInt)
           : cursorBigInt
         const rows = db.prepare(
-          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
            FROM todo_records
            WHERE uid = ? AND change_seq > ?
            ORDER BY change_seq ASC
@@ -193,6 +195,11 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
       })
     },
 
+    async readPatchReceipt(uid, mutationId, hash, shared) {
+      const { sql, args } = patchReceiptQuery(uid, mutationId, shared)
+      return withSqliteGuard(() => decodePatchReceipt(db.prepare(sql).get(...args), hash, Boolean(shared)))
+    },
+
     async applyMutation(
       uid: string,
       mutation: ValidatedMutationInput,
@@ -206,7 +213,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
         ).get(uid, mutation.mutationId) as unknown as RawMutationRow | undefined
 
         const existingRow = (db.prepare(
-          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
            FROM todo_records WHERE uid = ? AND id = ?`,
         ).get(uid, mutation.id) as unknown as RawTodoRecordRow | undefined) ?? null
 
@@ -217,6 +224,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
               return {
                 status: 'ok',
                 record: mapTodoRow(existingRow),
+                replayed: true,
               }
             }
             return {
@@ -225,6 +233,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
                 ...cachedRecord,
                 createdAt: cachedRecord.createdAt ?? null,
               },
+              replayed: true,
             }
           }
           return { status: 'conflict', error: 'mutation_reused' }
@@ -305,6 +314,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           ? nowIso
           : null
 
+        let lastActivityAt = nowIso
         if (mutation.version === 0) {
           db.prepare(
             `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id)
@@ -312,13 +322,15 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           ).run(uid, mutation.id, mutation.kind, nextVersion, effectiveValueJson, mutation.listId, nowIso, nowIso, seq)
         }
         else {
-          db.prepare(
+          const updated = db.prepare(
             `UPDATE todo_records
-             SET version = ?, value_json = ?, list_id = ?, updated_at = ?, deleted_at = ?, change_seq = ?
-             WHERE uid = ? AND id = ?`,
-          ).run(nextVersion, effectiveValueJson, mutation.value === null
+             SET version = ?, value_json = ?, list_id = ?, updated_at = ?, deleted_at = ?, change_seq = ?,
+                 last_activity_at = CASE WHEN kind = 'task' THEN ${NEXT_TASK_ACTIVITY_SQL} END
+             WHERE uid = ? AND id = ? RETURNING last_activity_at`,
+          ).get(nextVersion, effectiveValueJson, mutation.value === null
             ? null
-            : mutation.listId, nowIso, deletedAt, seq, uid, mutation.id)
+            : mutation.listId, nowIso, deletedAt, seq, nowIso, effectiveValueJson, uid, mutation.id)
+          lastActivityAt = String(updated?.last_activity_at ?? nowIso)
         }
 
         if (mutation.kind === 'task' && mutation.value === null) {
@@ -346,6 +358,9 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
             ? nowIso
             : (existingRow?.created_at ?? null),
           updatedAt: nowIso,
+          ...(mutation.kind === 'task'
+            ? { lastActivityAt }
+            : {}),
           deletedAt,
         }
 
@@ -357,14 +372,14 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
         db.prepare(PRUNE_TODO_MUTATIONS_SQL)
           .run(uid, subtractDaysIso(nowIso, TODO_MUTATIONS_RETENTION_DAYS), uid, TODO_MUTATIONS_MAX_ROWS_PER_USER)
 
-        return { status: 'ok', record: finalRecord }
+        return { status: 'ok', record: finalRecord, replayed: false }
       })
     },
 
     async exportLiveRecords(uid: string): Promise<TodoRecord[]> {
       return withSqliteGuard(() => {
         const rows = db.prepare(
-          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
            FROM todo_records
            WHERE uid = ? AND deleted_at IS NULL
            ORDER BY kind ASC, id ASC`,
@@ -427,7 +442,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
 
         for (const item of ordered) {
           const existing = db.prepare(
-            `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+            `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
              FROM todo_records WHERE uid = ? AND id = ?`,
           ).get(uid, item.id) as unknown as RawTodoRecordRow | undefined
 
@@ -479,9 +494,9 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
             const resolvedTs = resolveImportRecordTimestamps(item, nowIso)
 
             db.prepare(
-              `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id)
-               VALUES (?, ?, ?, 1, ?, ?, ?, ?, NULL, ?, NULL)`,
-            ).run(uid, item.id, item.kind, valueJson, item.listId, resolvedTs.createdAt, resolvedTs.updatedAt, nextSeq)
+              `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id)
+               VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+            ).run(uid, item.id, item.kind, valueJson, item.listId, resolvedTs.createdAt, resolvedTs.updatedAt, item.lastActivityAt ? resolvedTs.lastActivityAt : null, nextSeq)
 
             const finalRecord: TodoRecord = {
               id: item.id,
@@ -490,6 +505,9 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
               value: item.value,
               createdAt: resolvedTs.createdAt,
               updatedAt: resolvedTs.updatedAt,
+              ...(item.kind === 'task'
+                ? { lastActivityAt: resolvedTs.lastActivityAt }
+                : {}),
               deletedAt: null,
             }
             db.prepare(
@@ -539,7 +557,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
         const skippedIds: string[] = []
 
         const selectStmt = db.prepare(
-          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
            FROM todo_records WHERE uid = ? AND id = ? AND deleted_at IS NULL`,
         )
         const seqStmt = db.prepare(
@@ -1704,6 +1722,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
             `UPDATE todo_records
              SET version = version + 1,
                  value_json = ?,
+                 last_activity_at = NULL,
                  updated_at = ?,
                  change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
              WHERE uid = ? AND id = ? AND deleted_at IS NULL`,
@@ -1787,6 +1806,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
             `UPDATE todo_records
              SET version = version + 1,
                  value_json = ?,
+                 last_activity_at = NULL,
                  updated_at = ?,
                  change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
              WHERE uid = ? AND id = ? AND deleted_at IS NULL`,

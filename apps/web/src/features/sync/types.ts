@@ -15,6 +15,12 @@ export interface TodoDateTime {
   timeZone?: string
 }
 
+export interface TodoReminderEntry {
+  id: string
+  dateTime: string
+  timeZone?: string
+}
+
 export interface TodoBody {
   content: string
   contentType: 'text' | 'html'
@@ -103,6 +109,7 @@ export interface TodoTaskValue {
   startDateTime?: TodoDateTime
   reminderDateTime?: TodoDateTime
   isReminderOn?: boolean
+  additionalReminders?: TodoReminderEntry[]
   myDayDate?: string
   tags?: string[]
   recurrence?: TodoRecurrence | Record<string, unknown>
@@ -119,6 +126,7 @@ export interface TodoRecord {
   value: TodoListValue | TodoTaskValue | null
   createdAt?: string | null
   updatedAt: string
+  lastActivityAt?: string
   deletedAt: string | null
 }
 
@@ -132,6 +140,7 @@ export interface ImportMutationItem {
   value: TodoListValue | TodoTaskValue
   createdAt?: string | null
   updatedAt?: string | null
+  lastActivityAt?: string | null
 }
 
 export interface ImportResponse {

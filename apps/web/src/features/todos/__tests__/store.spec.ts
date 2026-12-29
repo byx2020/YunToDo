@@ -5,11 +5,147 @@ import { nextTick } from 'vue'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient, deterministicLegacyAndroidMigrationId } from '@/features/sync'
 import { addDaysToKey } from '../date-utils'
 import { createLocalGroupStorage, createMemoryGroupStorage } from '../group-storage'
-import { useTodoStore } from '../store'
+import { GUEST_PARTITION, useTodoStore } from '../store'
+import { sortActiveTasks } from '../task-view'
 
 describe('useTodoStore', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+  })
+
+  it('uses the update time for malformed activity and keeps manual sorting stable without mutating inputs', () => {
+    const tasks = [
+      {
+        id: 'a',
+        createdAt: null,
+        updatedAt: '2023-01-01T00:00:00Z',
+        value: { sortOrder: Number.NaN },
+      },
+      {
+        id: 'b',
+        createdAt: null,
+        updatedAt: '2024-01-01T00:00:00Z',
+        lastActivityAt: 'invalid',
+        value: { sortOrder: 1 },
+      },
+    ]
+    expect(sortActiveTasks(tasks, 'updated', true)[0].id).toBe('b')
+    expect(sortActiveTasks(tasks, 'manual', false)[0].id).toBe('b')
+    expect(tasks[0].id).toBe('a')
+  })
+
+  it('clamps activity to the local backup timeline, including different timestamp precisions', async () => {
+    const store = useTodoStore()
+    store.configureDeps({
+      storage: createMemoryStorage(),
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+    const createdAt = '2022-01-01T00:00:00Z'
+    const updatedAt = '2023-01-01T00:00:00Z'
+    const within = '2022-01-01T00:00:00.123Z'
+    const records = [
+      '2020-01-01T00:00:00Z',
+      within,
+      '2025-01-01T00:00:00Z',
+      'invalid',
+    ].map(lastActivityAt => ({
+      id: crypto.randomUUID(),
+      kind: 'task',
+      value: { title: '导入待办', status: 'notStarted' },
+      createdAt,
+      updatedAt,
+      lastActivityAt,
+      version: 1,
+      deletedAt: null,
+    }))
+    await store.importBackupJson(JSON.stringify({ format: 'yunlefun/todo-backup', records }))
+    expect(records.map(r => store.tasks.find(t => t.id === r.id)?.lastActivityAt)).toEqual([
+      createdAt,
+      within,
+      updatedAt,
+      updatedAt,
+    ])
+  })
+
+  it('keeps organization separate from activity for old records and scopes view choices to each account and list', async () => {
+    const storage = createMemoryStorage()
+    const old = '2022-11-22T00:00:00.000Z'
+    const recent = '2024-01-01T00:00:00.000Z'
+    const listId = crypto.randomUUID()
+    const taskId = crypto.randomUUID()
+    const otherId = crypto.randomUUID()
+    await storage.putRecords(GUEST_PARTITION, [
+      {
+        id: listId,
+        kind: 'list',
+        value: { title: '清单' },
+        version: 1,
+        updatedAt: recent,
+        deletedAt: null,
+      },
+      {
+        id: taskId,
+        kind: 'task',
+        value: { title: '旧任务', status: 'notStarted' },
+        version: 1,
+        updatedAt: old,
+        deletedAt: null,
+      },
+      {
+        id: otherId,
+        kind: 'task',
+        value: { title: '新任务', status: 'notStarted', listId },
+        version: 1,
+        updatedAt: recent,
+        deletedAt: null,
+      },
+    ])
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+    const nav = { type: 'list' as const, listId }
+    localStorage.setItem('yunle:todo:view-mode', JSON.stringify({ [`list:${listId}`]: 'byTag' }))
+    store.activeNav = nav
+    expect(store.currentViewMode).toBe('byTag')
+    expect(store.ignoreOrganizing).toBe(false)
+    await store.moveTaskToList(taskId, listId)
+    await store.updateTask(taskId, {
+      tags: ['蓝色'],
+      dueDate: '2027-01-01',
+      sortOrder: 5,
+    })
+    expect(store.activeTasks.map(t => t.id)).toEqual([taskId, otherId])
+    expect(store.activeTasks[0].lastActivityAt).toBe(old)
+    store.ignoreOrganizing = true
+    expect(store.activeTasks.map(t => t.id)).toEqual([otherId, taskId])
+    store.sortMode = 'dueDate'
+    expect(store.activeTasks[0].id).toBe(taskId)
+    store.activeNav = {
+      type: 'list',
+      listId: crypto.randomUUID(),
+    }
+    expect(store.ignoreOrganizing).toBe(false)
+    expect(store.sortMode).toBe('updated')
+    store.activeNav = nav
+    expect(store.sortMode).toBe('dueDate')
+    store.sortMode = 'updated'
+    expect(store.activeTasks[0].id).toBe(otherId)
+    await store.updateTask(taskId, { importance: 'high', tags: [] })
+    expect(store.activeTasks[0].id).toBe(taskId)
+    expect(store.activeTasks[0].lastActivityAt).toBe(store.activeTasks[0].updatedAt)
+    await store.switchPartition('other-user')
+    store.activeNav = nav
+    expect(store.currentViewMode).toBe('flat')
+    expect(store.ignoreOrganizing).toBe(false)
+    setActivePinia(createPinia())
+    const reloaded = useTodoStore()
+    reloaded.activeNav = nav
+    expect(reloaded.ignoreOrganizing).toBe(true)
+    expect(reloaded.currentViewMode).toBe('byTag')
   })
 
   it('supports full local CRUD, checklist management, list constraints, and partition switching', async () => {
@@ -1635,7 +1771,21 @@ describe('useTodoStore', () => {
   })
 
   it('supports My Day display strategies, moveTaskToList, and batch overdue update with undo', async () => {
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
     const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
     await store.switchPartition(null)
 
     const today = store.todayKey
@@ -1661,9 +1811,27 @@ describe('useTodoStore', () => {
     const doneTask = store.tasks.find(t => t.value.title === '已完成逾期')!
     await store.completeTask(doneTask.id)
 
+    await storage.putRecords(GUEST_PARTITION, [
+      {
+        id: '99999999-9999-4999-8999-999999999991',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '历史已完成逾期',
+          status: 'completed',
+          dueDateTime: { dateTime: `${yesterday}T00:00:00.0000000`, timeZone: 'UTC' },
+          completedDateTime: { dateTime: `${yesterday}T00:00:00.0000000`, timeZone: 'UTC' },
+        },
+        updatedAt: `${yesterday}T00:00:00.000Z`,
+        deletedAt: null,
+      },
+    ])
+    await store.refreshFromStorage()
+
     store.activeNav = { type: 'smart', key: 'today' }
     store.setMyDayDisplayStrategy('includeOverdue')
     expect(store.activeTasks.map(t => t.value.title).sort()).toEqual(['今日到期', '手动任务', '逾期一天', '逾期两天'].sort())
+    expect(store.completedTasks.map(t => t.value.title)).toEqual(['已完成逾期'])
     expect(store.smartCounts.today).toBe(4)
 
     store.setMyDayDisplayStrategy('todayOnly')
@@ -2058,5 +2226,146 @@ describe('useTodoStore', () => {
     const protectedList = store.lists.find(l => l.title === '受保护清单')!
     await store.deleteList(protectedList.id, { deleteTasks: true, expectedUid: 'other-account' })
     expect(store.lists.find(l => l.id === protectedList.id)).toBeTruthy()
+  })
+
+  it('shifts additionalReminders on recurring completion and validates additionalReminders in backups', async () => {
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+
+    await store.createTask({
+      title: '吃药多提醒',
+      dueDate: '2027-01-14',
+      recurrence: {
+        pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+        range: { type: 'noEnd', startDate: '2027-01-14' },
+      },
+    })
+    const task = store.tasks.find(t => t.value.title === '吃药多提醒')!
+    await store.updateTask(task.id, {
+      reminders: [
+        { id: 'primary', dateTime: '2027-01-14T12:30:00+08:00', timeZone: 'Asia/Shanghai' },
+        { id: 'rem-eve', dateTime: '2027-01-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      ],
+    })
+    const result = await store.completeTask(task.id)
+    expect(result?.spawnedChildId).toBeTruthy()
+    const child = store.tasks.find(t => t.id === result!.spawnedChildId)!
+    expect(child.value.dueDateTime?.dateTime).toContain('2027-02-14')
+    expect(child.value.isReminderOn).toBe(true)
+    expect(child.value.reminderDateTime?.dateTime).toContain('2027-02-14T12:30')
+    expect(child.value.additionalReminders).toHaveLength(1)
+    expect(child.value.additionalReminders![0].id).toBe('rem-eve')
+    expect(child.value.additionalReminders![0].dateTime).toContain('2027-02-14T18:30')
+
+    // Valid backup with 4 additionalReminders succeeds
+    const validRes = await store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'backup-multi-ok',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '合法多提醒',
+            status: 'notStarted',
+            isReminderOn: true,
+            reminderDateTime: { dateTime: '2027-01-14T08:00:00Z', timeZone: 'UTC' },
+            additionalReminders: [
+              { id: 'r1', dateTime: '2027-01-14T09:00:00Z', timeZone: 'UTC' },
+              { id: 'r2', dateTime: '2027-01-14T10:00:00Z', timeZone: 'UTC' },
+              { id: 'r3', dateTime: '2027-01-14T11:00:00Z', timeZone: 'UTC' },
+              { id: 'r4', dateTime: '2027-01-14T12:00:00Z', timeZone: 'UTC' },
+            ],
+          },
+          updatedAt: '2027-01-14T00:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }))
+    expect(validRes.importedTasks).toBe(1)
+
+    // > 4 additionalReminders rejected
+    await expect(store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'backup-multi-too-many',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '超限多提醒',
+            status: 'notStarted',
+            additionalReminders: [
+              { id: 'r1', dateTime: '2027-01-14T09:00:00Z' },
+              { id: 'r2', dateTime: '2027-01-14T10:00:00Z' },
+              { id: 'r3', dateTime: '2027-01-14T11:00:00Z' },
+              { id: 'r4', dateTime: '2027-01-14T12:00:00Z' },
+              { id: 'r5', dateTime: '2027-01-14T13:00:00Z' },
+            ],
+          },
+          updatedAt: '2027-01-14T00:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }))).rejects.toThrow('格式无效')
+
+    // Duplicate IDs rejected
+    await expect(store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'backup-multi-dup-id',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '重复ID',
+            status: 'notStarted',
+            additionalReminders: [
+              { id: 'dup', dateTime: '2027-01-14T09:00:00Z' },
+              { id: 'dup', dateTime: '2027-01-14T10:00:00Z' },
+            ],
+          },
+          updatedAt: '2027-01-14T00:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }))).rejects.toThrow('格式无效')
+
+    // Reserved "primary" ID rejected
+    await expect(store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'backup-multi-primary-id',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '保留ID',
+            status: 'notStarted',
+            additionalReminders: [
+              { id: 'primary', dateTime: '2027-01-14T09:00:00Z' },
+            ],
+          },
+          updatedAt: '2027-01-14T00:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }))).rejects.toThrow('格式无效')
   })
 })

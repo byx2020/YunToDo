@@ -6,6 +6,12 @@
 >
 > 机器可读规范：**OpenAPI 3.1.0**（仓库静态文件：[openapi.json](./openapi.json) · 线上实时地址：[https://todo-api.yunle.fun/openapi.json](https://todo-api.yunle.fun/openapi.json) · 自建实例：`<PUBLIC_ORIGIN>/openapi.json`）
 
+### 模拟账号管理边界
+
+私有管理服务只在官方 PostgreSQL 运行环境的容器内监听 3796 端口。该端口不得发布到网关。五端客户端、SQLite 和 D1 的同步协议保持不变。
+
+后台仅可为已移除的模拟账号发起清理。服务校验签名、受众、短时效和账号范围，检查跨账号共享记录、未完成的上传与对象归属。存在协作记录、未到期的附件预约或不可用的对象存储时阻止清理。确认清理时先核实并移除附件及暂存对象，随后在同一事务中复查清单并删除本账号的数据。若出现中断，保留附件记录供重试。第三方服务中的外部原件不在此操作范围内。
+
 ## 1. 交互式文档与开源工具生态
 
 服务端在 `GET /docs` 内置了基于 Scalar 的交互式 API 参考页（读取同源 `/openapi.json`），可直接在线浏览与查看 Schema；如需在 Scalar 页面内发起试调请求，请直接粘贴已签发的 `at+jwt` Bearer 访问令牌（`bearerAuth`）。
@@ -69,7 +75,7 @@ pnpm docs:openapi
 
 - **官方环境（`https://auth.yunle.fun` + `https://todo-api.yunle.fun`）**：
   - 官方待办服务严格遵循**单一入口域名 `https://todo-api.yunle.fun`**（不使用 `api.yunle.fun` 转发或双域名调用），对应 JWT 的单一受众 `resource`。
-  - 未显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS` 且未满足动态委托前提时，默认静态客户端白名单为内置 8 个客户端 ID：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`、`todo-cli`（若显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS`，始终优先采用所配置的列表）。
+  - 未显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS` 且未满足动态委托前提时，默认静态客户端白名单为内置 9 个客户端 ID：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`、`todo-cli`、`bot-server`（若显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS`，始终优先采用所配置的列表）。
   - **动态客户端准入委托**：仅当未显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS`、显式声明 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true`，且同时满足官方发行方（`EXTERNAL_AUTH_ISSUER=https://auth.yunle.fun/api/auth`）、官方资源标识（`TODO_RESOURCE=https://todo-api.yunle.fun`）、启用实时状态校验（`EXTERNAL_REQUIRE_STATUS_CHECK=true` 且配置了具备客户端级准入/吊销能力的 `EXTERNAL_ACCOUNT_STATUS_URL` + `EXTERNAL_ACCOUNT_STATUS_SECRET`）以及 `EXTERNAL_REQUIRE_AZP_MATCH=true` 时，待办服务端才会将客户端准入委托给所配置的状态校验端点（`['*']`），允许通过开放平台审批的新应用（如 `craft-hub-macos`）无需修改待办代码即可接入；管理员仍可随时设置 `EXTERNAL_ALLOWED_CLIENT_IDS` 显式锁定固定白名单。
   - **吊销与故障隔离**：实时状态端点返回 HTTP `400`（未登记或已吊销客户端）或 `{ active: false }` 时按当前请求拒绝（`403`）；响应中的 `clientId` / `uid` 不匹配或状态字段无效时返回 `503`；以上情况均不会触发共享故障冷却。其余任意非 `2xx` HTTP 状态（含 `401`/`403`/`404`/`429`/`5xx`）、请求超时、网络异常或非合法 JSON 响应均会返回 `503` 并进入 1 秒短时冷却保护。
   - 仅支持账号级检查而未按 `(uid, clientId)` 校验客户端授权的自建状态服务，禁止开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true`，应继续保留静态客户端白名单。
@@ -88,6 +94,10 @@ pnpm docs:openapi
 - 查询参数：`cursor`（64 位有符号非负整数字符串，`0`–`9223372036854775807`，首次传 `"0"`；纯数字前导零如 `"001"` 会被服务端规范化为 `"1"`，但不得带空白或重复传参）、`limit`（`1`–`100`，默认 `50`；禁止前导零、空白或重复传参）。
 - 返回：`{ records, cursor, hasMore }`，每条记录包含 `id`、`kind`（`list` | `task`）、`version`、`value`、`updatedAt`、`deletedAt`。
 - 客户端应在**同一次本地事务**中按 `id` 合并 `records` 并持久化新 `cursor`；`deletedAt` 非空且 `value` 为 `null` 表示墓碑删除。
+
+个人和共享任务的只读顶层字段 `lastActivityAt` 用于「最近更新 → 忽略整理操作」。新任务的初始值为 `updatedAt`。标题、备注、子步骤、链接、附件、重要性或状态变化时刷新。移动清单、调整标签（含共享标签重命名）、拖动排序、指派、加入我的一天、修改截止日期、提醒或重复规则只改变 `updatedAt`。一次提交中有任一内容变化即刷新。服务端按变更前后的任务值判定，普通写入不接受客户端覆盖该时间。版本、同步游标、共享清单修订号和幂等回执规则保持不变。
+
+旧记录及旧客户端缓存缺少该字段时，使用原 `updatedAt` 作为初值，首次整理保留整理前的时间。备份导入仅在创建个人任务时可选传入历史 `lastActivityAt`，沿用历史时间校验和时钟偏差限制，并截断到已知创建和修改时间范围内。缺省时跟随导入的修改时间。微软历史时间修复及迁移附件不将旧任务提前。
 
 #### 前台实时通知 `GET /v1/todos/events`
 
@@ -146,8 +156,8 @@ pnpm docs:openapi
 
 ## 5. 数据库迁移与微软待办导入工具
 
-- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`、`20261214020000_shared_list_collaborator_delete.sql`、`20261214030000_shared_profile_avatar.sql`、`20261214040000_rename_categories_to_tags.sql`、`20261214050000_shared_list_group_tags.sql`、`20261221010000_shared_list_admin.sql`、`20261222010000_todo_completed_cleanup_and_mutations_retention.sql`、`20261224010000_todo_record_created_at_and_timestamp_repair.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
-- **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`、`0006_shared_list_collaborator_delete.sql`、`0007_shared_profile_avatar.sql`、`0008_rename_categories_to_tags.sql`、`0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`、`0011_todo_mutations_retention.sql`、`0012_todo_record_created_at.sql`，Node 本地 SQLite 启动时自动按序应用）。
+- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`、`20261214020000_shared_list_collaborator_delete.sql`、`20261214030000_shared_profile_avatar.sql`、`20261214040000_rename_categories_to_tags.sql`、`20261214050000_shared_list_group_tags.sql`、`20261221010000_shared_list_admin.sql`、`20261222010000_todo_completed_cleanup_and_mutations_retention.sql`、`20261224010000_todo_record_created_at_and_timestamp_repair.sql`、`20261228010000_simulation_cleanup.sql`、`20261229010000_task_last_activity.sql`、`20261229020000_todo_apply_replayed.sql`、`20261229030000_todo_patch_hash.sql`（MCP 个人任务重放和增量更新的前置迁移），亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
+- **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`、`0006_shared_list_collaborator_delete.sql`、`0007_shared_profile_avatar.sql`、`0008_rename_categories_to_tags.sql`、`0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`、`0011_todo_mutations_retention.sql`、`0012_todo_record_created_at.sql`、`0013_todo_last_activity.sql`、`0014_shared_task_last_activity.sql`，Node 本地 SQLite 启动时自动按序应用）。
 - **记录顶层时间与无损回填**：`TodoRecord` 顶层包含不可变、服务端持有的 `createdAt: string | null`（历史迁移前记录为 `null`）与 `updatedAt: string`（均统一为 UTC `YYYY-MM-DDTHH:mm:ss.sssZ`）。普通 `/v1/todos/mutations` 不接受客户端自报历史时间；`/v1/todos/import/preview` 与 `/v1/todos/import/apply` 支持在 `version = 0` 新建记录上携带可选历史 `createdAt` / `updatedAt`（不晚于服务端当前时间 + 5 分钟，超出当前时间部分按当前时间截断，且 `todo_mutations.created_at` 始终取真实服务器时间）。`POST /v1/integrations/microsoft-todo/repair-timestamps` 免费开放（无会员门禁），使用短时只读 Graph 访问令牌读取清单任务时间并匹配主 ID、旧 CLI 稳定 ID 及存活的重导代数 ID（`:r1`、`:r2`…），仅推进 `change_seq`（不递增 `version`），无损补齐缺失的 `createdAt` 并在 `version === 1` 时修正 `updatedAt`。
 - **批量清理已完成待办**：`POST /v1/todos/completed/cleanup`（需 `todos:write`，请求体 `{ mode: 'older_than_days' | 'all', olderThanDays?, dryRun?, limit? }`，默认 `limit = 200`、最大 `500`；免费与超限用户永远放行）。`older_than_days` 仅按 `completedDateTime.dateTime`（无时区后缀按 UTC）判断，缺失或非法完成时间的任务跳过不删；`all` 模式清理全部已完成任务。删除写墓碑但不写入个人幂等回执表；非 `dryRun` 且有删除时合并触发 1 次 SSE 与集成推送，并异步回收关联 COS 附件。
 - **微软 To Do 备份与导入脚本**：[export-microsoft-todo.mjs](../scripts/export-microsoft-todo.mjs) 与 [import-todo-backup.mjs](../scripts/import-todo-backup.mjs)。
@@ -215,9 +225,55 @@ pnpm docs:openapi
 
 iOS 开启「同步到系统日历」并授权后，保存或同步到本机的未完成待办会联动到「云待办」日历。有提醒时间的显示为 30 分钟日程，只有截止日期的显示为全天，无日期的不写入。提醒通知由云待办安排，需另行允许通知。建议同一日历账户仅在一台设备开启。
 
+### 个人待办多提醒契约
+
+个人待办在保留现有主提醒字段（`isReminderOn`、`reminderDateTime`，逻辑 ID 为 `"primary"`）以兼容旧客户端与微软 To Do 导入的前提下，支持通过可选字段 `additionalReminders` 挂载最多 **4** 条附加提醒（单条待办合计最多 **5** 条）：
+
+```json
+{
+  "isReminderOn": true,
+  "reminderDateTime": { "dateTime": "2027-01-14T12:30:00", "timeZone": "Asia/Shanghai" },
+  "additionalReminders": [
+    { "id": "rem-2", "dateTime": "2027-01-14T18:30:00", "timeZone": "Asia/Shanghai" }
+  ]
+}
+```
+
+- **字段校验**：`additionalReminders` 元素必须包含唯一非空 `id`（1~64 字符，不得为 `"primary"`）、`dateTime`（1~64 字符）及可选 `timeZone`（≤ 128 字符），均禁止 NUL 与孤立代理项；非法或超过 4 条返回 `400 invalid_reminders`。
+- **归一化与兼容**：单条任务仅 1 个提醒时客户端省略 `additionalReminders`；删除主提醒后第 2 条自动提升为 `reminderDateTime`；关闭总开关（`isReminderOn: false`）同步清除全部提醒。
+- **重复推进与通知**：完成重复任务时，全部有效提醒分别按相对截止日期的天数偏移独立平移到下一期，并保留原 `additionalReminders` 的 `id`；通知操作「推迟 15 分钟」仅推迟触发当前通知的那一条提醒，「标记完成」撤销该任务名下全部提醒。
+- **共享清单隔离**：共享清单继续拒绝 `additionalReminders`，复制投影时会剥离全部提醒并计入剥离统计。
+
 
 ### 共享清单管理员
 
 创建者自动拥有全部权限。仅创建者能调用 `PATCH /v1/shared-lists/{listId}/members/{targetUid}`（`todos:write`），提交 `{"isAdmin":true,"listRevision":"当前清单版本"}` 授权，传 false 撤销。返回 409 时请刷新后重新确认。管理员保留 `role=editor`，另有 `isAdmin=true`，可管理邀请、移除普通成员和删除任意待办。退出后重新加入恢复普通成员身份。授权、解散及清单设置仍由创建者管理。
 
 所有有效成员均可修改待办。普通成员默认只能删除自己创建的待办，创建者可以开放全员删除。共享快照中每项待办的 `canDelete` 表示当前账号的删除权限，提交时服务端会再次校验。
+
+---
+
+## Remote MCP 协议入口（`/v1/todo/mcp`）
+
+`POST /v1/todo/mcp` 是云待办唯一的统一 MCP 协议入口，提供无状态 Streamable HTTP MCP（JSON-RPC 2.0，协议版本 `2025-03-26`）接口，兼容官方 OAuth2（含 `bot-server`、`todo-cli` 及开放平台客户端）与自建模式；`GET` / `DELETE` 返回 `405` 并携带 `Allow: POST`。完整的连接、OAuth 自动发现、PKCE 授权、客户端准入、工具 Schema 与联调示例见 [Remote MCP 连接与授权规范](./mcp.md)。
+
+- **Scope 分级**：
+  - `todos:read`：开放只读工具 `todo_list_lists`、`todo_search_tasks`、`todo_get_task`。
+  - `todos:write`：额外开放 `todo_create_task`、`todo_update_task` 和 `todo_complete_task`（缺少写权限时在 `tools/list` 隐藏，直接调用返回 JSON-RPC `-32602`）。
+- **契约与边界**：
+  - `todo_create_task` 显式区分 `scope: "personal" | "shared"`：`personal` 必须传 `listId`（收件箱传 `null`，清单不存在直接返回 `list_not_found`，不退回收件箱）；`shared` 必填 `listId` 与 `membershipInstanceId`，拒绝 `myDayDate` / `reminderAt` 等个人专属字段。
+  - 兼容 `2025-03-26` 及以上客户端：工具成功与业务错误结果均在 `content[0].text` 输出完整序列化 JSON，并同步附带 `structuredContent`（未预期内部异常返回 JSON-RPC `-32603`）。
+  - 传输安全与内容协商：强制 `Content-Type: application/json`（否则 `415`）、验证 `Accept` 接受 JSON（否则 `406`）、服务端校验 `Origin` 白名单（非白名单返回 `403`，无 `Origin` 非浏览器客户端放行）；请求体上限 `128 KiB`（超出返回 `413`）；`401` / `403 insufficient_scope` 均返回 RFC 6750 `WWW-Authenticate`（并由 CORS 暴露）。
+  - OAuth 自动发现以 `WWW-Authenticate` 中的 `resource_metadata` 为准。资源为站点根地址时使用 `GET /.well-known/oauth-protected-resource`，有路径时在其后追加资源路径。其他路径返回 404。外部模式向 `authorization_servers` 指向的签发方发现端点，自建模式使用 `GET /.well-known/oauth-authorization-server/api/auth`。
+  - 个人搜索未查询已配置的共享存储时省略 `sharedListsAvailable`，未配置或已知未就绪时返回 `false`。
+  - 支持单条及 1–20 条批处理 JSON-RPC 请求（批内请求 `id` 不可重复）；纯通知或纯响应消息（含纯被动批处理）返回 HTTP `202`。
+  - 幂等重放保护：个人与共享任务的幂等重放均不重复触发 SSE 广播或外部集成推送。个人任务创建结果中的 `replayed` 标识是否命中历史回执。旧版委托接口 `POST /internal/bot/todos/create` 使用新 nonce 和相同请求体重试时也只返回原有 `record`，不重复广播或推送。
+
+#### 增量更新与完成
+
+先用 `todo_get_task` 确认作用域和目标。两种写操作都要求 `scope`、`taskId`、`listId`、`mutationId`（每次新操作使用新 UUID）和 `expectedVersion`（读取到的正整数版本）。个人收件箱传 `listId: null`。共享清单还要传当前的 `membershipInstanceId`。
+
+- `todo_update_task` 至少提供一项增量。用 `noteAppend` 追加纯文本，用 `addTags`、`removeTags` 增减标签。用 `addSteps: [{"displayName":"核对日期"}]` 新增步骤，可指定唯一 ID。用 `updateSteps: [{"id":"原步骤 ID","isChecked":true}]` 按 ID 修改名称或勾选状态，不接受数组下标或全量覆盖。
+- `todo_complete_task` 仅完成当前任务。个人重复待办返回 `recurrence_not_supported`，请在支持生成下期的客户端完成。已完成的任务再次以新请求完成时返回 `already_completed`。
+- 网络重试必须原样重发，跨午夜也保持原版本、参数和操作 ID。回执保留期内，任务移动、删除后仍能重放已提交的结果，共享任务要求原成员身份仍有效。收到 `version_conflict`、`membership_changed`、`step_conflict`、`mutation_reused` 时停止，重新读取并请用户确认，禁止自动换版本覆盖。
+- 通知链接采用 Web `/?scope=shared&listId=<清单 UUID>&taskId=<任务 UUID>` 或 Apple `fun.yunle.todo://open?scope=shared&listId=<清单 UUID>&taskId=<任务 UUID>`。客户端用当前登录身份确认清单与任务，不能访问时提示用户，不打开同 ID 的个人任务。

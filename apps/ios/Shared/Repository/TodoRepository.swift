@@ -17,6 +17,24 @@ nonisolated struct TodoUiSnapshot: Equatable, Sendable {
     var deferredTaskErrors: [String: String] = [:]
     var lastSyncedAt: Int64?
 
+    var quickAddLists: [TodoListItem] {
+        guard lists.count > 1 else { return lists }
+        var latest: [String: Int64] = [:]
+        func record(_ id: String, _ createdAt: String?) {
+            guard let time = createdAt.flatMap(TodoSortMode.timestampMillis) else { return }
+            latest[id] = max(latest[id] ?? .min, time)
+        }
+        for list in lists { record(list.id, list.createdAt) }
+        for task in tasks {
+            if let id = task.value.listId { record(id, task.createdAt) }
+        }
+        return lists.sorted { (latest[$0.id] ?? .min) > (latest[$1.id] ?? .min) }
+    }
+
+    var ungroupedLists: [TodoListItem] {
+        groupPreferences.orderedLists(lists.filter { $0.sidebarGroup == nil }, in: nil)
+    }
+
     func listTitle(byId listId: String?) -> String? {
         guard let listId = listId?.trimmingCharacters(in: .whitespacesAndNewlines), !listId.isEmpty else {
             return nil
@@ -76,6 +94,7 @@ final class TodoRepository {
     private let syncEngine: TodoSyncEngine
     private let activeUidDefaults: UserDefaults
     private let groupPreferencesStore: ListGroupPreferencesStore
+    @ObservationIgnored var onTaskCompleted: () -> Void = {}
     private let onDataChanged: () -> Void
     private let onSyncRequested: () -> Void
     private let onReauthRequired: (_ message: String?, _ uid: String, _ sessionId: String?) -> Void
@@ -86,8 +105,27 @@ final class TodoRepository {
     private(set) var activeSessionId: String?
     private(set) var lastActionError: String?
 
+    private struct CachedListEntry {
+        let version: Int
+        let createdAt: String?
+        let updatedAt: String
+        let valueJson: String
+        let item: TodoListItem
+    }
+
+    private struct CachedTaskEntry {
+        let version: Int
+        let createdAt: String?
+        let updatedAt: String
+        let valueJson: String
+        let item: TodoTaskItem
+    }
+
     @ObservationIgnored private var syncGeneration = 0
     @ObservationIgnored private var hasResolvedSession: Bool
+    @ObservationIgnored private var parsedCacheUid: String?
+    @ObservationIgnored private var parsedListCache: [String: CachedListEntry] = [:]
+    @ObservationIgnored private var parsedTaskCache: [String: CachedTaskEntry] = [:]
 
     private var isLocalOnly: Bool {
         activeUid == TodoConfig.localUid
@@ -122,6 +160,9 @@ final class TodoRepository {
 
     func setUnresolvedSession() {
         hasResolvedSession = false
+        parsedCacheUid = nil
+        parsedListCache.removeAll()
+        parsedTaskCache.removeAll()
         TodoConfig.writeSharedActiveUidUnresolved(defaults: activeUidDefaults)
         activeUid = TodoConfig.localUid
         activeSessionId = nil
@@ -420,6 +461,7 @@ final class TodoRepository {
         noteText: String? = nil,
         reminderDateTime: TodoDateTime? = nil,
         isReminderOn: Bool = false,
+        additionalReminders: [TodoReminderEntry] = [],
         recurrence: TodoRecurrence? = nil,
         myDayDate: String? = nil,
         tags: [String] = [],
@@ -451,6 +493,7 @@ final class TodoRepository {
             noteText: noteText,
             reminderDateTime: reminderDateTime,
             isReminderOn: isReminderOn,
+            additionalReminders: additionalReminders,
             recurrence: recurrence,
             myDayDate: myDayDate,
             tags: tags,
@@ -507,6 +550,7 @@ final class TodoRepository {
             lastActionError = nil
             snapshot = buildSnapshot(uid: activeUid)
             notifyMutated()
+            if result.newlyCompleted { onTaskCompleted() }
             return TaskCompletionOutcome(
                 task: parentTask,
                 spawnedNextId: result.spawnedSuccessor?.id
@@ -518,7 +562,7 @@ final class TodoRepository {
     }
 
     @discardableResult
-    func setTaskStatus(taskId: String, status: TodoStatus, today: Date = Date()) -> TodoTaskItem? {
+    func setTaskStatus(taskId: String, status: TodoStatus, today: Date = Date(), isUndo: Bool = false) -> TodoTaskItem? {
         do {
             let result = try syncEngine.applyTaskCompletionTransition(
                 uid: activeUid,
@@ -533,6 +577,7 @@ final class TodoRepository {
             lastActionError = nil
             snapshot = buildSnapshot(uid: activeUid)
             notifyMutated()
+            if !isUndo && result.newlyCompleted { onTaskCompleted() }
             return task
         } catch {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -618,6 +663,8 @@ final class TodoRepository {
         noteText: OptionalPatch<String?> = .unchanged,
         reminderDateTime: OptionalPatch<TodoDateTime?> = .unchanged,
         isReminderOn: OptionalPatch<Bool> = .unchanged,
+        additionalReminders: OptionalPatch<[TodoReminderEntry]> = .unchanged,
+        reminders: OptionalPatch<[TodoReminderEntry]> = .unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
         myDayDate: OptionalPatch<String?> = .unchanged,
         tags: OptionalPatch<[String]> = .unchanged,
@@ -670,6 +717,8 @@ final class TodoRepository {
                     noteText: noteText,
                     reminderDateTime: reminderDateTime,
                     isReminderOn: isReminderOn,
+                    additionalReminders: additionalReminders,
+                    reminders: reminders,
                     recurrence: recurrence,
                     myDayDate: myDayDate,
                     tags: tags,
@@ -692,11 +741,38 @@ final class TodoRepository {
             lastActionError = nil
             snapshot = buildSnapshot(uid: activeUid)
             notifyMutated()
+            if result.newlyCompleted { onTaskCompleted() }
             return toTaskItem(result.updatedParent)
         } catch {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             return nil
         }
+    }
+
+    @discardableResult
+    func snoozeTaskReminder(
+        taskId: String,
+        reminderId: String = TodoReminderEntry.primaryId,
+        snoozeUntil: Date
+    ) -> TodoTaskItem? {
+        guard let existing = getTask(taskId: taskId) else { return nil }
+        let snoozed = TodoDateUtils.encodeLocalReminderDateTime(snoozeUntil)
+        let current = existing.value.effectiveReminders
+        var replaced = false
+        var nextEntries = current.map { entry -> TodoReminderEntry in
+            if entry.id == reminderId {
+                replaced = true
+                return TodoReminderEntry(id: entry.id, dateTime: snoozed.dateTime, timeZone: snoozed.timeZone)
+            }
+            return entry
+        }
+        if !replaced {
+            let newId = (reminderId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || reminderId.lowercased() == TodoReminderEntry.primaryId)
+                ? TodoReminderEntry.primaryId
+                : reminderId
+            nextEntries.append(TodoReminderEntry(id: newId, dateTime: snoozed.dateTime, timeZone: snoozed.timeZone))
+        }
+        return updateTask(taskId: taskId, reminders: .set(nextEntries))
     }
 
     @discardableResult
@@ -897,7 +973,7 @@ final class TodoRepository {
         previousStatus: TodoStatus,
         spawnedChildId: String?
     ) -> Bool {
-        guard let restored = setTaskStatus(taskId: taskId, status: previousStatus) else {
+        guard let restored = setTaskStatus(taskId: taskId, status: previousStatus, isUndo: true) else {
             return false
         }
         if let spawnedChildId,
@@ -980,6 +1056,54 @@ final class TodoRepository {
     @discardableResult
     func setListGroup(listId: String, group: TodoListGroupRef?) -> TodoListItem? {
         updateList(listId: listId, title: nil, group: .set(group))
+    }
+
+    /// Group membership syncs. Ordering groups and individual lists is a local preference.
+    @discardableResult
+    func moveSidebarItem(
+        _ item: ListSidebarItemID,
+        toGroupId groupId: String? = nil,
+        before nextItem: ListSidebarItemID?,
+        expectedUid: String
+    ) -> Bool {
+        guard expectedUid == activeUid, item != nextItem else { return false }
+        // Resolve anchors and membership against the latest snapshot, even if sync ran mid-drag.
+        let buckets = ListGroupPreferencesStore.buildBuckets(lists: snapshot.lists, prefs: snapshot.groupPreferences)
+        let group: TodoListGroupRef?
+        let siblings: [ListSidebarItemID]
+        if let groupId {
+            guard case .list = item, let bucket = buckets.first(where: { $0.id == groupId }) else { return false }
+            group = bucket.group
+            siblings = bucket.lists.map { .list($0.id) }
+        } else {
+            group = nil
+            siblings = snapshot.groupPreferences.orderedRootItems(groups: buckets, ungrouped: snapshot.ungroupedLists)
+        }
+
+        var order = siblings.filter { $0 != item }
+        if let nextItem {
+            guard let index = order.firstIndex(of: nextItem) else { return false }
+            order.insert(item, at: index)
+        } else {
+            order.append(item)
+        }
+        guard order != siblings else { return false }
+        switch item {
+        case .group:
+            guard siblings.contains(item) else { return false }
+        case .list(let listId):
+            guard let source = snapshot.lists.first(where: { $0.id == listId }) else { return false }
+            if source.sidebarGroup?.id != groupId {
+                guard setListGroup(listId: listId, group: group) != nil else { return false }
+            }
+        }
+
+        // Moving the last child can remove its old folder from the snapshot.
+        var prefs = snapshot.groupPreferences
+        prefs.setSidebarOrder(order, in: groupId, currentLists: snapshot.lists)
+        groupPreferencesStore.save(prefs, uid: activeUid)
+        snapshot.groupPreferences = prefs
+        return true
     }
 
     @discardableResult
@@ -1089,8 +1213,6 @@ final class TodoRepository {
             }
             lastActionError = nil
             if count > 0 {
-                let updatedPrefs = groupPreferencesStore.load(uid: activeUid).removing(groupId: groupId)
-                groupPreferencesStore.save(updatedPrefs, uid: activeUid)
                 snapshot = buildSnapshot(uid: activeUid)
                 notifyMutated()
             }
@@ -1378,7 +1500,9 @@ final class TodoRepository {
             localOnly: isLocalOnly,
             today: today
         )
-        return applyBatchResult(result)
+        let count = applyBatchResult(result)
+        if completed && count > 0 { onTaskCompleted() }
+        return count
     }
 
     @discardableResult
@@ -1435,6 +1559,7 @@ final class TodoRepository {
     }
 
     func batchSetTasksCompletedAsync(taskIds: [String], completed: Bool, today: Date = Date()) async -> Int {
+        let capturedSession = activeSessionId
         let capturedUid = activeUid
         let capturedLocalOnly = isLocalOnly
         let engine = syncEngine
@@ -1449,7 +1574,9 @@ final class TodoRepository {
             )
         }.value
         guard activeUid == capturedUid else { return 0 }
-        return applyBatchResult(result)
+        let count = applyBatchResult(result)
+        if completed && count > 0 && capturedSession == activeSessionId { onTaskCompleted() }
+        return count
     }
 
     func batchSetTasksImportantAsync(taskIds: [String], important: Bool) async -> Int {
@@ -2030,7 +2157,7 @@ final class TodoRepository {
     private func buildSnapshot(uid: String) -> TodoUiSnapshot {
         let records: [TodoRecord]
         do {
-            records = try localStore.tryListRecords(uid: uid)
+            records = try localStore.tryListActiveRecords(uid: uid)
         } catch {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             let meta = localStore.getMeta(uid: uid)
@@ -2045,17 +2172,63 @@ final class TodoRepository {
             )
         }
 
+        if parsedCacheUid != uid {
+            parsedCacheUid = uid
+            parsedListCache.removeAll()
+            parsedTaskCache.removeAll()
+        }
+
         var lists: [TodoListItem] = []
         var tasks: [TodoTaskItem] = []
+        var nextListCache: [String: CachedListEntry] = [:]
+        var nextTaskCache: [String: CachedTaskEntry] = [:]
 
-        for record in records where record.deletedAt == nil && record.valueJson != nil {
+        for record in records where record.deletedAt == nil {
+            guard let rawJson = record.valueJson else { continue }
             switch record.kind {
             case .list:
-                if let item = toListItem(record) { lists.append(item) }
+                if let cached = parsedListCache[record.id],
+                   cached.version == record.version,
+                   cached.createdAt == record.createdAt,
+                   cached.updatedAt == record.updatedAt,
+                   cached.valueJson == rawJson
+                {
+                    lists.append(cached.item)
+                    nextListCache[record.id] = cached
+                } else if let item = toListItem(record) {
+                    lists.append(item)
+                    nextListCache[record.id] = CachedListEntry(
+                        version: record.version,
+                        createdAt: record.createdAt,
+                        updatedAt: record.updatedAt,
+                        valueJson: rawJson,
+                        item: item
+                    )
+                }
             case .task:
-                if let item = toTaskItem(record) { tasks.append(item) }
+                if let cached = parsedTaskCache[record.id],
+                   cached.item.lastActivityAt == record.lastActivityAt,
+                   cached.version == record.version,
+                   cached.createdAt == record.createdAt,
+                   cached.updatedAt == record.updatedAt,
+                   cached.valueJson == rawJson
+                {
+                    tasks.append(cached.item)
+                    nextTaskCache[record.id] = cached
+                } else if let item = toTaskItem(record) {
+                    tasks.append(item)
+                    nextTaskCache[record.id] = CachedTaskEntry(
+                        version: record.version,
+                        createdAt: record.createdAt,
+                        updatedAt: record.updatedAt,
+                        valueJson: rawJson,
+                        item: item
+                    )
+                }
             }
         }
+        parsedListCache = nextListCache
+        parsedTaskCache = nextTaskCache
 
         lists.sort { $0.value.title.localizedCaseInsensitiveCompare($1.value.title) == .orderedAscending }
         tasks.sort { $0.updatedAt > $1.updatedAt }
@@ -2120,7 +2293,7 @@ final class TodoRepository {
         else {
             return nil
         }
-        return TodoTaskItem(id: record.id, version: record.version, value: parsed, createdAt: record.createdAt, updatedAt: record.updatedAt)
+        return TodoTaskItem(id: record.id, version: record.version, value: parsed, createdAt: record.createdAt, updatedAt: record.updatedAt, lastActivityAt: record.lastActivityAt)
     }
 
     nonisolated static func deterministicMigrationId(namespace: String, sourceId: String) -> String {

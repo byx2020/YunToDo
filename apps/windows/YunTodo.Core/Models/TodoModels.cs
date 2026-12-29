@@ -87,6 +87,175 @@ public sealed record TodoDateTime
     public string? TimeZone { get; init; }
 }
 
+public sealed record TodoReminderEntry
+{
+    public const string PrimaryId = "primary";
+    public const int MaxPerTask = 5;
+
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+
+    [JsonPropertyName("dateTime")]
+    public required string DateTime { get; init; }
+
+    [JsonPropertyName("timeZone")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TimeZone { get; init; }
+
+    public TodoDateTime AsDateTime() => new() { DateTime = DateTime, TimeZone = TimeZone };
+}
+
+public sealed record NormalizedRemindersResult(
+    bool IsReminderOn,
+    TodoDateTime? Primary,
+    IReadOnlyList<TodoReminderEntry> Additional);
+
+public static class TodoReminderNormalizer
+{
+    private sealed record Candidate(
+        TodoReminderEntry Entry,
+        int Order,
+        DateTimeOffset? InstantUtc,
+        string FallbackKey);
+
+    public static IReadOnlyList<TodoReminderEntry> GetEffectiveReminders(TodoTaskValue task)
+    {
+        if (task.IsReminderOn == false)
+            return [];
+
+        var candidates = new List<Candidate>();
+        var order = 0;
+
+        if (task.ReminderDateTime is { } primary && !string.IsNullOrWhiteSpace(primary.DateTime))
+        {
+            var dt = primary.DateTime.Trim();
+            var tz = string.IsNullOrWhiteSpace(primary.TimeZone) ? null : primary.TimeZone.Trim();
+            DateTimeOffset? instant = TodoReminderSelection.TryParseReminderUtc(new TodoDateTime { DateTime = dt, TimeZone = tz }, out var utc)
+                ? utc
+                : null;
+            candidates.Add(new Candidate(
+                new TodoReminderEntry { Id = TodoReminderEntry.PrimaryId, DateTime = dt, TimeZone = tz },
+                order++,
+                instant,
+                $"{dt}|{tz ?? ""}"));
+        }
+
+        if (task.AdditionalReminders is { Count: > 0 })
+        {
+            foreach (var raw in task.AdditionalReminders)
+            {
+                if (raw is null || string.IsNullOrWhiteSpace(raw.DateTime))
+                    continue;
+                var dt = raw.DateTime.Trim();
+                var tz = string.IsNullOrWhiteSpace(raw.TimeZone) ? null : raw.TimeZone.Trim();
+                var rawId = raw.Id?.Trim() ?? "";
+                var id = !string.IsNullOrEmpty(rawId) && !string.Equals(rawId, TodoReminderEntry.PrimaryId, StringComparison.OrdinalIgnoreCase)
+                    ? rawId
+                    : $"rem-{order + 1}";
+                DateTimeOffset? instant = TodoReminderSelection.TryParseReminderUtc(new TodoDateTime { DateTime = dt, TimeZone = tz }, out var utc)
+                    ? utc
+                    : null;
+                candidates.Add(new Candidate(
+                    new TodoReminderEntry { Id = id, DateTime = dt, TimeZone = tz },
+                    order++,
+                    instant,
+                    $"{dt}|{tz ?? ""}"));
+            }
+        }
+
+        return DedupAndSort(candidates)
+            .Take(TodoReminderEntry.MaxPerTask)
+            .Select(c => c.Entry)
+            .ToArray();
+    }
+
+    public static NormalizedRemindersResult Normalize(IEnumerable<TodoReminderEntry> entries)
+    {
+        var candidates = new List<Candidate>();
+        var order = 0;
+
+        foreach (var raw in entries)
+        {
+            if (raw is null || string.IsNullOrWhiteSpace(raw.DateTime))
+                continue;
+            var dt = raw.DateTime.Trim();
+            var tz = string.IsNullOrWhiteSpace(raw.TimeZone) ? null : raw.TimeZone.Trim();
+            var rawId = raw.Id?.Trim() ?? "";
+            DateTimeOffset? instant = TodoReminderSelection.TryParseReminderUtc(new TodoDateTime { DateTime = dt, TimeZone = tz }, out var utc)
+                ? utc
+                : null;
+            candidates.Add(new Candidate(
+                new TodoReminderEntry { Id = rawId, DateTime = dt, TimeZone = tz },
+                order++,
+                instant,
+                $"{dt}|{tz ?? ""}"));
+        }
+
+        var ordered = DedupAndSort(candidates).Take(TodoReminderEntry.MaxPerTask).ToList();
+        if (ordered.Count == 0)
+            return new NormalizedRemindersResult(false, null, []);
+
+        var first = ordered[0].Entry;
+        var primary = new TodoDateTime { DateTime = first.DateTime, TimeZone = first.TimeZone };
+        if (ordered.Count == 1)
+            return new NormalizedRemindersResult(true, primary, []);
+
+        var usedIds = new HashSet<string>(StringComparer.Ordinal) { TodoReminderEntry.PrimaryId };
+        var additional = new List<TodoReminderEntry>(ordered.Count - 1);
+        for (var i = 1; i < ordered.Count; i++)
+        {
+            var item = ordered[i].Entry;
+            var id = item.Id;
+            if (string.IsNullOrEmpty(id)
+                || string.Equals(id, TodoReminderEntry.PrimaryId, StringComparison.OrdinalIgnoreCase)
+                || usedIds.Contains(id)
+                || id.Length > 64)
+            {
+                id = Guid.NewGuid().ToString("D").ToLowerInvariant();
+            }
+            usedIds.Add(id);
+            additional.Add(new TodoReminderEntry { Id = id, DateTime = item.DateTime, TimeZone = item.TimeZone });
+        }
+
+        return new NormalizedRemindersResult(true, primary, additional);
+    }
+
+    private static List<Candidate> DedupAndSort(List<Candidate> candidates)
+    {
+        var seenInstants = new HashSet<long>();
+        var seenFallback = new HashSet<string>(StringComparer.Ordinal);
+        var deduped = new List<Candidate>(candidates.Count);
+
+        foreach (var item in candidates)
+        {
+            if (item.InstantUtc.HasValue)
+            {
+                if (!seenInstants.Add(item.InstantUtc.Value.ToUnixTimeMilliseconds()))
+                    continue;
+            }
+            else
+            {
+                if (!seenFallback.Add(item.FallbackKey))
+                    continue;
+            }
+            deduped.Add(item);
+        }
+
+        deduped.Sort((a, b) =>
+        {
+            if (a.InstantUtc.HasValue && b.InstantUtc.HasValue && a.InstantUtc.Value != b.InstantUtc.Value)
+                return a.InstantUtc.Value.CompareTo(b.InstantUtc.Value);
+            if (a.InstantUtc.HasValue && !b.InstantUtc.HasValue)
+                return -1;
+            if (!a.InstantUtc.HasValue && b.InstantUtc.HasValue)
+                return 1;
+            return a.Order.CompareTo(b.Order);
+        });
+
+        return deduped;
+    }
+}
+
 public sealed record TodoBody
 {
     [JsonPropertyName("content")]
@@ -273,6 +442,10 @@ public sealed record TodoTaskValue : IJsonOnDeserialized
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? IsReminderOn { get; init; }
 
+    [JsonPropertyName("additionalReminders")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<TodoReminderEntry>? AdditionalReminders { get; init; }
+
     [JsonPropertyName("recurrence")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public TodoRecurrence? Recurrence { get; init; }
@@ -356,6 +529,9 @@ public sealed record SyncRecord
 
     [JsonPropertyName("updatedAt")]
     public required string UpdatedAt { get; init; }
+
+    [JsonPropertyName("lastActivityAt")]
+    public string? LastActivityAt { get; init; }
 
     [JsonPropertyName("deletedAt")]
     public string? DeletedAt { get; init; }
@@ -667,6 +843,56 @@ public sealed class SmartAddImageCoordinator
 
 public static class TodoJson
 {
+    // Match server semantics while offline. DeepEquals respects array order
+    // but ignores object key order across different platform encoders.
+    internal static bool HasSameActivity(string previousJson, string nextJson)
+    {
+        try
+        {
+            using var previous = JsonDocument.Parse(previousJson);
+            using var next = JsonDocument.Parse(nextJson);
+            return HasSameActivity(previous.RootElement, next.RootElement);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasSameActivity(JsonElement a, JsonElement b)
+    {
+
+        static JsonElement Field(JsonElement item, string name) =>
+            item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) ? value : default;
+
+        static string Text(JsonElement item, string key, string fallback = "") =>
+            Field(item, key) is { ValueKind: JsonValueKind.String } value ? value.GetString()! : fallback;
+
+        static (string, string) Body(JsonElement item)
+        {
+            var body = Field(item, "body");
+            return (Text(body, "contentType", "text"),
+                body.ValueKind == JsonValueKind.String ? body.GetString()! : Text(body, "content"));
+        }
+
+        static bool SameItems(JsonElement left, JsonElement right, string key)
+        {
+            var x = Field(left, key);
+            var y = Field(right, key);
+            static bool Empty(JsonElement items) => items.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
+                || (items.ValueKind == JsonValueKind.Array && items.GetArrayLength() == 0);
+            return Empty(x) ? Empty(y) : !Empty(y) && JsonElement.DeepEquals(x, y);
+        }
+
+        return Text(a, "title") == Text(b, "title")
+            && Text(a, "status") == Text(b, "status")
+            && Text(a, "importance", "normal") == Text(b, "importance", "normal")
+            && Body(a) == Body(b)
+            && SameItems(a, b, "checklistItems")
+            && SameItems(a, b, "linkedResources")
+            && SameItems(a, b, "attachments");
+    }
+
     public static readonly JsonSerializerOptions SerializerOptions = new()
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
@@ -1074,7 +1300,7 @@ public static class TodoTagHelper
     {
         var pinned = NormalizeGroupTags(groupTags);
         var pinnedKeys = new List<string>();
-        var bucketOrder = new List<string>();
+        var unpinnedKeys = new List<string>();
         var bucketMap = new Dictionary<string, List<T>>(StringComparer.OrdinalIgnoreCase);
         var bucketMeta = new Dictionary<string, (string Label, bool IsPinned)>(StringComparer.OrdinalIgnoreCase);
 
@@ -1084,7 +1310,6 @@ public static class TodoTagHelper
             if (string.IsNullOrEmpty(key) || bucketMap.ContainsKey(key))
                 continue;
             pinnedKeys.Add(key);
-            bucketOrder.Add(key);
             bucketMap[key] = [];
             bucketMeta[key] = (tag, true);
         }
@@ -1110,7 +1335,7 @@ public static class TodoTagHelper
             {
                 list = [];
                 bucketMap[firstKey] = list;
-                bucketOrder.Add(firstKey);
+                unpinnedKeys.Add(firstKey);
                 bucketMeta[firstKey] = (firstTag, false);
             }
             list.Add(item);
@@ -1121,6 +1346,9 @@ public static class TodoTagHelper
         var filterKey = filter.SelectedTagString is { } ft ? TagKey(ft) : null;
         var result = new List<TagGroupBucket<T>>();
 
+        var bucketOrder = pinnedKeys.Concat(unpinnedKeys
+            .OrderBy(k => PresetColorAliases.GetValueOrDefault(k, int.MaxValue))
+            .ThenBy(k => k, StringComparer.Ordinal));
         foreach (var key in bucketOrder)
         {
             var bucketItems = bucketMap[key];
@@ -1310,6 +1538,28 @@ public static class CompletedCleanupTimestampHelper
             DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
             out var parsed)
             ? parsed
+            : null;
+    }
+
+    public static DateTimeOffset? ParseCompletedDateTime(TodoDateTime? completedDateTime)
+    {
+        if (completedDateTime is null || string.IsNullOrWhiteSpace(completedDateTime.DateTime))
+            return null;
+
+        var raw = completedDateTime.DateTime.Trim();
+        if (!IsoRegex.IsMatch(raw))
+            return null;
+
+        var normalized = new TodoDateTime
+        {
+            DateTime = raw.Replace(' ', 'T'),
+            TimeZone = string.IsNullOrWhiteSpace(completedDateTime.TimeZone)
+                ? "UTC"
+                : completedDateTime.TimeZone.Trim(),
+        };
+
+        return TodoReminderSelection.TryParseReminderUtc(normalized, out var utc)
+            ? utc
             : null;
     }
 

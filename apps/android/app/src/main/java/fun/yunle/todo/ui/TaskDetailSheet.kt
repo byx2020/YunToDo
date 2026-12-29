@@ -9,6 +9,7 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,6 +51,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -107,6 +109,8 @@ import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.data.model.TodoRecurrence
 import `fun`.yunle.todo.data.model.TodoRecurrenceEngine
 import `fun`.yunle.todo.data.model.TodoRecurrencePreset
+import `fun`.yunle.todo.data.model.TodoReminderEntry
+import `fun`.yunle.todo.data.model.TodoReminderNormalizer
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.data.sync.TodoAttachmentImageInspector
 import `fun`.yunle.todo.data.sync.TodoAttachmentManager
@@ -149,6 +153,7 @@ internal data class TaskDetailDraft(
     val selectedDueDate: String?,
     val reminderDateTime: TodoDateTime?,
     val isReminderOn: Boolean,
+    val additionalReminders: List<TodoReminderEntry> = emptyList(),
     val recurrence: TodoRecurrence?,
     val myDayDate: String?,
     val tags: List<String> = emptyList(),
@@ -223,6 +228,7 @@ internal data class TaskDetailDraft(
             selectedDueDate = task.value.dueDateKey,
             reminderDateTime = task.value.reminderDateTime,
             isReminderOn = task.value.isReminderOn,
+            additionalReminders = task.value.additionalReminders,
             recurrence = task.value.recurrence,
             myDayDate = task.value.myDayDate,
             tags = TodoTagHelper.readTaskTags(task.value.tags),
@@ -257,6 +263,7 @@ internal data class TaskDetailDraft(
             selectedDueDate = if (dueDateDirty) selectedDueDate else task.value.dueDateKey,
             reminderDateTime = if (reminderDirty) reminderDateTime else task.value.reminderDateTime,
             isReminderOn = if (reminderDirty) isReminderOn else task.value.isReminderOn,
+            additionalReminders = if (reminderDirty) additionalReminders else task.value.additionalReminders,
             recurrence = if (recurrenceDirty) recurrence else task.value.recurrence,
             myDayDate = if (myDayDirty) myDayDate else task.value.myDayDate,
             tags = if (tagsDirty) tags else TodoTagHelper.readTaskTags(task.value.tags),
@@ -289,13 +296,20 @@ internal object TaskDetailDraftStore {
     }
 }
 
+enum class TaskDetailDismissMode {
+    STAY_IN_APP,
+    RETURN_TO_SOURCE,
+    RETURN_TO_SOURCE_IMMEDIATE,
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TaskDetailSheet(
     task: TodoTaskItem,
     lists: List<TodoListItem>,
     availableTags: List<String> = emptyList(),
-    onDismiss: (returnToSource: Boolean) -> Unit,
+    returnToSourceOnBack: Boolean = false,
+    onDismiss: (TaskDetailDismissMode) -> Unit,
     onSave: (
         title: String?,
         completed: Boolean?,
@@ -304,6 +318,7 @@ fun TaskDetailSheet(
         dueDateKey: OptionalPatch<String?>,
         reminderDateTime: OptionalPatch<TodoDateTime?>,
         isReminderOn: OptionalPatch<Boolean>,
+        reminders: OptionalPatch<List<TodoReminderEntry>>,
         recurrence: OptionalPatch<TodoRecurrence?>,
         myDayDate: OptionalPatch<String?>,
         tags: OptionalPatch<List<String>>,
@@ -341,6 +356,7 @@ fun TaskDetailSheet(
     var showReminderDatePicker by remember { mutableStateOf(false) }
     var pendingReminderDateKey by remember { mutableStateOf<String?>(null) }
     var showReminderTimePicker by remember { mutableStateOf(false) }
+    var editingReminderId by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showCustomRecurrenceEditor by remember { mutableStateOf(false) }
     var customRecurrenceUnit by remember { mutableStateOf(TodoCustomRecurrenceUnit.WEEKLY) }
@@ -433,6 +449,7 @@ fun TaskDetailSheet(
         val next = transform(draft)
         draft = next
         TaskDetailDraftStore.put(draftKey, next)
+        didFlushOnClose = false
         if (clearError) {
             saveError = null
         }
@@ -478,6 +495,7 @@ fun TaskDetailSheet(
         dueDatePatch: OptionalPatch<String?> = OptionalPatch.Unchanged,
         reminderDatePatch: OptionalPatch<TodoDateTime?> = OptionalPatch.Unchanged,
         reminderOnPatch: OptionalPatch<Boolean> = OptionalPatch.Unchanged,
+        remindersPatch: OptionalPatch<List<TodoReminderEntry>> = OptionalPatch.Unchanged,
         recurrencePatch: OptionalPatch<TodoRecurrence?> = OptionalPatch.Unchanged,
         myDayPatch: OptionalPatch<String?> = OptionalPatch.Unchanged,
         tagsPatch: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
@@ -495,6 +513,7 @@ fun TaskDetailSheet(
             dueDatePatch,
             reminderDatePatch,
             reminderOnPatch,
+            remindersPatch,
             recurrencePatch,
             myDayPatch,
             tagsPatch,
@@ -689,6 +708,14 @@ fun TaskDetailSheet(
     val selectedDueDate = draft.selectedDueDate
     val reminderDateTime = draft.reminderDateTime
     val isReminderOn = draft.isReminderOn
+    val additionalReminders = draft.additionalReminders
+    val effectiveReminders = remember(isReminderOn, reminderDateTime, additionalReminders) {
+        TodoReminderNormalizer.effectiveReminders(
+            isReminderOn = isReminderOn,
+            reminderDateTime = reminderDateTime,
+            additionalReminders = additionalReminders,
+        )
+    }
     val recurrence = draft.recurrence
     val myDayDate = draft.myDayDate
     val tags = draft.tags
@@ -705,9 +732,6 @@ fun TaskDetailSheet(
     val eveningPreset = remember(draftKey) { TodoDateUtils.nextReminderEveningPreset(nowZoned) }
     val eveningPresetLabel = remember(eveningPreset, todayKey) {
         if (eveningPreset.toLocalDate().toString() == todayKey) "今晚 20:00" else "明晚 20:00"
-    }
-    val activeReminderLabel = remember(isReminderOn, reminderDateTime) {
-        if (isReminderOn) TodoDateUtils.formatReminderDisplay(reminderDateTime) else null
     }
 
     val trimmedTitle = title.trim()
@@ -732,16 +756,47 @@ fun TaskDetailSheet(
 
     val safeLinks = remember(task.id, task.version) { task.value.safeLinkedResources }
 
-    fun dismissAndFlush(returnToSource: Boolean) {
+    fun applyNormalizedReminders(rawList: List<TodoReminderEntry>) {
+        val normalized = TodoReminderNormalizer.normalize(rawList)
+        commitImmediatePatch(
+            remindersPatch = OptionalPatch.Set(rawList),
+        ) {
+            it.copy(
+                reminderDateTime = normalized.primary,
+                isReminderOn = normalized.isReminderOn,
+                additionalReminders = normalized.additional,
+                reminderDirty = false,
+            )
+        }
+    }
+
+    fun addQuickReminder(encoded: TodoDateTime) {
+        val newEntry = TodoReminderEntry(
+            id = UUID.randomUUID().toString().lowercase(Locale.US),
+            dateTime = encoded.dateTime,
+            timeZone = encoded.timeZone,
+        )
+        val nextList = effectiveReminders.toMutableList()
+        if (nextList.size < TodoReminderEntry.MAX_PER_TASK) {
+            nextList.add(newEntry)
+        } else {
+            nextList[nextList.lastIndex] = newEntry
+        }
+        applyNormalizedReminders(nextList)
+    }
+
+    fun dismissAndFlush(mode: TaskDetailDismissMode) {
         if (!didDelete && !didFlushOnClose) {
             if (!flushPendingEdits()) {
-                coroutineScope.launch { sheetState.show() }
+                if (mode != TaskDetailDismissMode.RETURN_TO_SOURCE_IMMEDIATE) {
+                    coroutineScope.launch { sheetState.show() }
+                }
                 return
             }
             didFlushOnClose = true
         }
         TaskDetailDraftStore.remove(draftKey)
-        onDismiss(returnToSource)
+        onDismiss(mode)
     }
 
     fun deleteAndClear() {
@@ -773,10 +828,16 @@ fun TaskDetailSheet(
     }
 
     ModalBottomSheet(
-        onDismissRequest = { dismissAndFlush(returnToSource = true) },
+        onDismissRequest = { dismissAndFlush(TaskDetailDismissMode.RETURN_TO_SOURCE) },
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
+        properties = ModalBottomSheetProperties(
+            shouldDismissOnBackPress = !returnToSourceOnBack,
+        ),
     ) {
+        BackHandler(enabled = returnToSourceOnBack) {
+            dismissAndFlush(TaskDetailDismissMode.RETURN_TO_SOURCE_IMMEDIATE)
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -842,7 +903,7 @@ fun TaskDetailSheet(
                         )
                     }
                     IconButton(
-                        onClick = { dismissAndFlush(returnToSource = false) },
+                        onClick = { dismissAndFlush(TaskDetailDismissMode.STAY_IN_APP) },
                         modifier = Modifier.testTag("task_detail_close_button"),
                     ) {
                         Icon(
@@ -871,7 +932,7 @@ fun TaskDetailSheet(
                         onClick = {
                             didFlushOnClose = true
                             TaskDetailDraftStore.remove(draftKey)
-                            onDismiss(false)
+                            onDismiss(TaskDetailDismissMode.STAY_IN_APP)
                         },
                     ) {
                         Text("放弃修改并关闭")
@@ -1335,12 +1396,47 @@ fun TaskDetailSheet(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (activeReminderLabel != null) {
-                        Text(
-                            text = activeReminderLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                    Text(
+                        text = if (effectiveReminders.isEmpty()) "未设置" else "${effectiveReminders.size}/${TodoReminderEntry.MAX_PER_TASK}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (effectiveReminders.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (effectiveReminders.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        effectiveReminders.forEachIndexed { idx, entry ->
+                            val label = TodoDateUtils.formatReminderDisplay(entry.asDateTime()) ?: entry.dateTime
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            ensureNotificationPermissionIfNeeded()
+                                            editingReminderId = entry.id
+                                            showReminderDatePicker = true
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            applyNormalizedReminders(effectiveReminders.filter { it.id != entry.id })
+                                        },
+                                    ) {
+                                        Text("删除", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Row(
@@ -1351,17 +1447,7 @@ fun TaskDetailSheet(
                         selected = false,
                         onClick = {
                             ensureNotificationPermissionIfNeeded()
-                            val next = TodoDateUtils.encodeLocalReminderDateTime(ZonedDateTime.now().plusHours(1))
-                            commitImmediatePatch(
-                                reminderDatePatch = OptionalPatch.Set(next),
-                                reminderOnPatch = OptionalPatch.Set(true),
-                            ) {
-                                it.copy(
-                                    reminderDateTime = next,
-                                    isReminderOn = true,
-                                    reminderDirty = false,
-                                )
-                            }
+                            addQuickReminder(TodoDateUtils.encodeLocalReminderDateTime(ZonedDateTime.now().plusHours(1)))
                         },
                         label = { Text("1 小时后") },
                     )
@@ -1370,17 +1456,7 @@ fun TaskDetailSheet(
                         onClick = {
                             ensureNotificationPermissionIfNeeded()
                             val preset = TodoDateUtils.nextReminderEveningPreset(ZonedDateTime.now())
-                            val next = TodoDateUtils.encodeLocalReminderDateTime(preset)
-                            commitImmediatePatch(
-                                reminderDatePatch = OptionalPatch.Set(next),
-                                reminderOnPatch = OptionalPatch.Set(true),
-                            ) {
-                                it.copy(
-                                    reminderDateTime = next,
-                                    isReminderOn = true,
-                                    reminderDirty = false,
-                                )
-                            }
+                            addQuickReminder(TodoDateUtils.encodeLocalReminderDateTime(preset))
                         },
                         label = { Text(eveningPresetLabel) },
                     )
@@ -1391,44 +1467,28 @@ fun TaskDetailSheet(
                             val tomorrowMorning = LocalDate.now().plusDays(1)
                                 .atTime(LocalTime.of(9, 0))
                                 .atZone(ZoneId.systemDefault())
-                            val next = TodoDateUtils.encodeLocalReminderDateTime(tomorrowMorning)
-                            commitImmediatePatch(
-                                reminderDatePatch = OptionalPatch.Set(next),
-                                reminderOnPatch = OptionalPatch.Set(true),
-                            ) {
-                                it.copy(
-                                    reminderDateTime = next,
-                                    isReminderOn = true,
-                                    reminderDirty = false,
-                                )
-                            }
+                            addQuickReminder(TodoDateUtils.encodeLocalReminderDateTime(tomorrowMorning))
                         },
                         label = { Text("明天 09:00") },
                     )
-                    FilterChip(
-                        selected = isReminderOn && activeReminderLabel != null,
-                        onClick = {
-                            ensureNotificationPermissionIfNeeded()
-                            showReminderDatePicker = true
-                        },
-                        label = { Text("自选时间") },
-                    )
-                    if (isReminderOn || reminderDateTime != null) {
+                    if (effectiveReminders.size < TodoReminderEntry.MAX_PER_TASK) {
                         FilterChip(
                             selected = false,
                             onClick = {
-                                commitImmediatePatch(
-                                    reminderDatePatch = OptionalPatch.Set(null),
-                                    reminderOnPatch = OptionalPatch.Set(false),
-                                ) {
-                                    it.copy(
-                                        reminderDateTime = null,
-                                        isReminderOn = false,
-                                        reminderDirty = false,
-                                    )
-                                }
+                                ensureNotificationPermissionIfNeeded()
+                                editingReminderId = null
+                                showReminderDatePicker = true
                             },
-                            label = { Text("清除") },
+                            label = { Text("添加提醒") },
+                        )
+                    }
+                    if (effectiveReminders.isNotEmpty()) {
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                applyNormalizedReminders(emptyList())
+                            },
+                            label = { Text("清除全部") },
                         )
                     }
                 }
@@ -2214,8 +2274,10 @@ fun TaskDetailSheet(
     }
 
     if (showReminderDatePicker) {
-        val existingReminderLocal = remember(reminderDateTime) {
-            TodoDateUtils.parseLocalDateTime(reminderDateTime)
+        val targetReminder = editingReminderId?.let { id -> effectiveReminders.firstOrNull { it.id == id }?.asDateTime() }
+            ?: reminderDateTime
+        val existingReminderLocal = remember(targetReminder) {
+            TodoDateUtils.parseLocalDateTime(targetReminder)
                 ?.withZoneSameInstant(ZoneId.systemDefault())
                 ?.toLocalDate()
                 ?.toString()
@@ -2249,8 +2311,10 @@ fun TaskDetailSheet(
     }
 
     if (showReminderTimePicker) {
-        val existingZoned = remember(reminderDateTime) {
-            TodoDateUtils.parseLocalDateTime(reminderDateTime)
+        val targetReminder = editingReminderId?.let { id -> effectiveReminders.firstOrNull { it.id == id }?.asDateTime() }
+            ?: reminderDateTime
+        val existingZoned = remember(targetReminder) {
+            TodoDateUtils.parseLocalDateTime(targetReminder)
                 ?.withZoneSameInstant(ZoneId.systemDefault())
                 ?: ZonedDateTime.now().plusHours(1)
         }
@@ -2272,16 +2336,20 @@ fun TaskDetailSheet(
                             .atTime(LocalTime.of(timePickerState.hour, timePickerState.minute))
                             .atZone(ZoneId.systemDefault())
                         val encoded = TodoDateUtils.encodeLocalReminderDateTime(zoned)
-                        commitImmediatePatch(
-                            reminderDatePatch = OptionalPatch.Set(encoded),
-                            reminderOnPatch = OptionalPatch.Set(true),
-                        ) {
-                            it.copy(
-                                reminderDateTime = encoded,
-                                isReminderOn = true,
-                                reminderDirty = false,
-                            )
+                        val editingId = editingReminderId
+                        if (editingId != null) {
+                            val nextList = effectiveReminders.map { entry ->
+                                if (entry.id == editingId) {
+                                    TodoReminderEntry(id = entry.id, dateTime = encoded.dateTime, timeZone = encoded.timeZone)
+                                } else {
+                                    entry
+                                }
+                            }
+                            applyNormalizedReminders(nextList)
+                        } else {
+                            addQuickReminder(encoded)
                         }
+                        editingReminderId = null
                         showReminderTimePicker = false
                     },
                 ) {
@@ -2289,7 +2357,12 @@ fun TaskDetailSheet(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showReminderTimePicker = false }) {
+                TextButton(
+                    onClick = {
+                        editingReminderId = null
+                        showReminderTimePicker = false
+                    },
+                ) {
                     Text("取消")
                 }
             },

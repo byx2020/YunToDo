@@ -37,12 +37,14 @@ final class SharedListsStore {
     /// Incremented whenever the active session resets or a list is removed/membership changes.
     private(set) var removedListNotice: String?
 
+    @ObservationIgnored var onTaskCompleted: () -> Void = {}
     private let apiClient: SharedListApiClientProtocol
 
     /// Separate `snapshotRevisionByListId` (ETag for `If-None-Match`) from `appliedMutationRevisionByListId`
     /// so single-task mutations never advance the conditional snapshot ETag.
     private var snapshotRevisionByListId: [String: String] = [:]
     private var appliedMutationRevisionByListId: [String: String] = [:]
+    private var playedCompletionKeys: Set<String> = []
     private var listEpochByListId: [String: Int] = [:]
     private var inventoryRequestSeq: Int = 0
     private var snapshotRequestSeqByListId: [String: Int] = [:]
@@ -92,6 +94,7 @@ final class SharedListsStore {
         removedListNotice = nil
         snapshotRevisionByListId = [:]
         appliedMutationRevisionByListId = [:]
+        playedCompletionKeys = []
         listEpochByListId = [:]
         snapshotRequestSeqByListId = [:]
     }
@@ -254,7 +257,17 @@ final class SharedListsStore {
     }
 
     func refreshSnapshot(listId: String, force: Bool = false) async {
-        guard let uid = activeUid else { return }
+        _ = await loadSnapshot(listId: listId, force: force)
+    }
+
+    func canOpenSharedTask(listId: String, taskId: String) async -> Bool {
+        guard await loadSnapshot(listId: listId, force: true),
+              let snapshot = snapshotsByListId[listId] else { return false }
+        return snapshot.tasks.contains { $0.id == taskId && $0.deletedAt == nil && $0.value != nil }
+    }
+
+    private func loadSnapshot(listId: String, force: Bool = false) async -> Bool {
+        guard let uid = activeUid else { return false }
         let sessionId = activeSessionId
         let startEpoch = listEpochByListId[listId, default: 0]
         let startMembershipId = currentMembershipInstanceId(for: listId)
@@ -284,7 +297,7 @@ final class SharedListsStore {
                 sessionId: sessionId,
                 startEpoch: startEpoch,
                 reqSeq: reqSeq
-            ) else { return }
+            ) else { return false }
 
             switch result {
             case .notModified(let etag):
@@ -302,19 +315,20 @@ final class SharedListsStore {
                 } else if let appliedRev = appliedMutationRevisionByListId[listId],
                           compareRevisions(snapshot.list.listRevision, appliedRev) < 0
                 {
-                    // Stale 200 snapshot older than an already-applied mutation must not roll back UI.
-                    return
+                    // Access was confirmed. Keep the newer snapshot for this membership.
+                    return snapshotsByListId[listId]?.list.membershipInstanceId == snapshot.list.membershipInstanceId
                 }
                 snapshotRevisionByListId[listId] = etag ?? snapshot.list.listRevision
                 snapshotsByListId[listId] = snapshot
                 reconcileSummaryWithSnapshot(snapshot)
             }
+            return true
         } catch let apiError as SharedApiError where apiError.code == "not_a_member" {
             guard activeUid == uid,
                   activeSessionId == sessionId,
                   listEpochByListId[listId, default: 0] == startEpoch,
                   currentMembershipInstanceId(for: listId) == startMembershipId
-            else { return }
+            else { return false }
             purgeListLocal(listId, notifyReason: "你已不在该共享清单中，已返回个人待办")
         } catch {
             if isCurrentListSession(
@@ -327,6 +341,7 @@ final class SharedListsStore {
                 lastErrorMessage = error.localizedDescription
             }
         }
+        return false
     }
 
     func createSharedList(title: String) async throws -> SharedListSummary {
@@ -531,6 +546,10 @@ final class SharedListsStore {
         sessionId: String?
     ) async throws -> SharedMutationOutcome {
         let startEpoch = listEpochByListId[listId, default: 0]
+        let initiatedCompletion = value?.isCompleted == true
+            && (snapshotsByListId[listId]?.tasks.contains(where: {
+                $0.id == taskId && $0.version == expectedVersion && $0.deletedAt == nil && $0.value?.isCompleted == false
+            }) ?? false)
 
         do {
             let outcome = try await apiClient.mutateTask(
@@ -547,6 +566,7 @@ final class SharedListsStore {
                 listId: listId,
                 taskId: taskId,
                 outcome: outcome,
+                initiatedCompletion: initiatedCompletion,
                 uid: uid,
                 sessionId: sessionId,
                 startEpoch: startEpoch,
@@ -595,6 +615,7 @@ final class SharedListsStore {
                    currentMembershipInstanceId(for: listId) == membershipInstanceId
                 {
                     nextValue.status = desiredStatus
+                    let retryInitiatedCompletion = serverTask.value?.isCompleted == false && nextValue.isCompleted
                     let retryOutcome = try await apiClient.mutateTask(
                         listId: listId,
                         mutationId: UUID().uuidString.lowercased(),
@@ -609,6 +630,7 @@ final class SharedListsStore {
                         listId: listId,
                         taskId: taskId,
                         outcome: retryOutcome,
+                        initiatedCompletion: retryInitiatedCompletion,
                         uid: uid,
                         sessionId: sessionId,
                         startEpoch: startEpoch,
@@ -856,6 +878,7 @@ final class SharedListsStore {
         listId: String,
         taskId: String,
         outcome: SharedMutationOutcome,
+        initiatedCompletion: Bool,
         uid: String,
         sessionId: String?,
         startEpoch: Int,
@@ -867,6 +890,19 @@ final class SharedListsStore {
               currentMembershipInstanceId(for: listId) == startMembershipId
         else { return }
 
+        let playIfCompleted = {
+            guard initiatedCompletion,
+                  let task = outcome.task,
+                  task.deletedAt == nil,
+                  task.value?.isCompleted == true
+            else { return }
+            let completionKey = "\(uid)|\(sessionId ?? "")|\(listId)|\(taskId)|\(task.version)"
+            if !self.playedCompletionKeys.contains(completionKey) {
+                self.playedCompletionKeys.insert(completionKey)
+                self.onTaskCompleted()
+            }
+        }
+
         guard var snap = snapshotsByListId[listId] else {
             if let currentApplied = appliedMutationRevisionByListId[listId],
                compareRevisions(outcome.listRevision, currentApplied) < 0
@@ -874,6 +910,7 @@ final class SharedListsStore {
                 return
             }
             appliedMutationRevisionByListId[listId] = outcome.listRevision
+            playIfCompleted()
             return
         }
 
@@ -888,7 +925,7 @@ final class SharedListsStore {
 
         if let task = outcome.task {
             if let existingIdx = snap.tasks.firstIndex(where: { $0.id == task.id }) {
-                if task.version < snap.tasks[existingIdx].version {
+                if task.version < snap.tasks[existingIdx].version || snap.tasks[existingIdx].deletedAt != nil {
                     return
                 }
                 if task.deletedAt != nil || task.value == nil {
@@ -910,6 +947,7 @@ final class SharedListsStore {
         }
         snapshotsByListId[listId] = snap
         reconcileSummaryWithSnapshot(snap)
+        playIfCompleted()
     }
 
     private func applyConflictServerTask(

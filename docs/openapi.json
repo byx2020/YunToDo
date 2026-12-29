@@ -3,7 +3,7 @@
   "info": {
     "title": "云乐坊待办同步 API（YunLeFun Todo Sync）",
     "version": "1.0.0",
-    "description": "离线优先跨端待办增量同步、幂等变更、批量迁移导入与全量备份导出协议。所有客户端通过 OAuth2 S256 PKCE 换取短效 `at+jwt` 资源令牌（官方生产 300 秒、自建模式 900 秒，以响应 `expires_in` 为准）并按 `Yunle-Todo-Subject` 隔离本地数据分区。\n\n相关入口：[Web 客户端 (todo.yunle.fun)](https://todo.yunle.fun) · [云乐坊开发者文档](https://docs.yunle.fun/apps/todo) · [GitHub 仓库 (YunLeFun/todo)](https://github.com/YunLeFun/todo) · [自建部署指南](https://github.com/YunLeFun/todo/blob/main/docs/self-hosting.md)\n\n交互调试提示：在 Scalar 页面调试受保护接口时，请直接粘贴已签发的 `at+jwt` Bearer 访问令牌（`bearerAuth`）；OAuth2 授权码流程须使用已登记的回调地址、S256 PKCE 与对应 `resource` 参数。"
+    "description": "离线优先跨端待办增量同步、幂等变更、批量迁移导入与全量备份导出协议。所有客户端通过 OAuth2 S256 PKCE 换取短效 `at+jwt` 资源令牌（官方生产 300 秒、自建模式 900 秒，以响应 `expires_in` 为准）并按 `Yunle-Todo-Subject` 隔离本地数据分区。\n\n模拟测试账号的移除和数据清理仅限统一管理后台，公开同步 API 与五端客户端均不提供该操作。\n\n相关入口：[Web 客户端 (todo.yunle.fun)](https://todo.yunle.fun) · [云乐坊开发者文档](https://docs.yunle.fun/apps/todo) · [GitHub 仓库 (YunLeFun/todo)](https://github.com/YunLeFun/todo) · [自建部署指南](https://github.com/YunLeFun/todo/blob/main/docs/self-hosting.md)\n\n交互调试提示：在 Scalar 页面调试受保护接口时，请直接粘贴已签发的 `at+jwt` Bearer 访问令牌（`bearerAuth`）；OAuth2 授权码流程须使用已登记的回调地址、S256 PKCE 与对应 `resource` 参数。"
   },
   "externalDocs": {
     "description": "云乐坊开发者文档 · 云待办同步 API 接入指南",
@@ -43,6 +43,10 @@
     {
       "name": "SharedLists",
       "description": "多人协作共享项目清单（独立分区与快照协议）"
+    },
+    {
+      "name": "MCP",
+      "description": "Remote MCP Streamable HTTP 协议入口（OAuth2 Bearer）"
     }
   ],
   "paths": {
@@ -4423,6 +4427,309 @@
           }
         }
       }
+    },
+    "/.well-known/oauth-protected-resource": {
+      "get": {
+        "tags": [
+          "MCP"
+        ],
+        "summary": "OAuth 2.0 受保护资源元数据（RFC 9728 / MCP 自动发现）",
+        "operationId": "getOAuthProtectedResourceMetadata",
+        "responses": {
+          "200": {
+            "description": "返回 resource 与 authorization_servers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "当前部署的资源或签发方与该发现路径不匹配"
+          }
+        }
+      }
+    },
+    "/.well-known/oauth-protected-resource/v1/todo/mcp": {
+      "get": {
+        "tags": [
+          "MCP"
+        ],
+        "summary": "OAuth 2.0 受保护资源元数据（MCP 路径变体，RFC 9728）",
+        "operationId": "getTodoMcpOAuthProtectedResourceMetadata",
+        "responses": {
+          "200": {
+            "description": "返回 resource 与 authorization_servers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "当前部署的资源或签发方与该发现路径不匹配"
+          }
+        }
+      }
+    },
+    "/.well-known/oauth-authorization-server/api/auth": {
+      "get": {
+        "tags": [
+          "MCP"
+        ],
+        "summary": "OAuth 2.0 授权服务器元数据（自建 /api/auth issuer 发现路径，RFC 8414）",
+        "operationId": "getSelfHostedOAuthAuthorizationServerMetadata",
+        "responses": {
+          "200": {
+            "description": "返回 issuer、authorization_endpoint、token_endpoint 与 PKCE S256 能力",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "当前部署的资源或签发方与该发现路径不匹配"
+          }
+        }
+      }
+    },
+    "/v1/todo/mcp": {
+      "post": {
+        "tags": [
+          "MCP"
+        ],
+        "summary": "无状态 Streamable HTTP MCP（JSON-RPC 2.0）入口",
+        "description": "通过 OAuth2 Bearer 访问令牌暴露云待办领域工具：仅含 `todos:read` 时可见 `todo_list_lists` / `todo_search_tasks` / `todo_get_task`，包含 `todos:write` 时额外开放 `todo_create_task`、`todo_update_task` 和 `todo_complete_task`，后两者要求 expectedVersion、mutationId，并按稳定步骤 ID 和标签增量修改或完成非重复任务（显式区分 `personal` 与 `shared` 作用域）。支持单条或 1–20 条批处理 JSON-RPC 2.0 请求；纯通知/纯响应返回 HTTP `202`；同时在 `content[0].text` 输出完整 JSON 与 `structuredContent` 以兼容 `2025-03-26` 及以上客户端；携带非白名单 `Origin` 返回 `403`。",
+        "operationId": "postTodoMcp",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:read"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    },
+                    "minItems": 1,
+                    "maxItems": 20
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "JSON-RPC 2.0 响应（业务/冲突错误以 `isError: true` 与 `structuredContent.error` + `content[0].text` 返回；未预期内部异常返回 `-32603`）",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "纯 JSON-RPC 通知或响应消息已接收（无响应体）",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            }
+          },
+          "400": {
+            "description": "无效 JSON-RPC 请求、重复批处理 ID 或 JSON 解析失败（`-32700` / `-32600`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "406": {
+            "description": "Accept 头未接受 `application/json`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "请求体超过 128 KiB 上限",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type 不是 `application/json`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "MCP"
+        ],
+        "summary": "不支持 SSE 持久会话（仅支持 POST JSON-RPC）",
+        "operationId": "getTodoMcp",
+        "responses": {
+          "403": {
+            "description": "携带不允许的 Origin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "无状态 Streamable HTTP 端点仅允许 POST",
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string",
+                  "example": "POST"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "MCP"
+        ],
+        "summary": "不支持会话销毁（仅支持 POST JSON-RPC）",
+        "operationId": "deleteTodoMcp",
+        "responses": {
+          "403": {
+            "description": "携带不允许的 Origin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "无状态 Streamable HTTP 端点仅允许 POST",
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string",
+                  "example": "POST"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4537,6 +4844,52 @@
           }
         }
       },
+      "TodoDateTime": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "dateTime"
+        ],
+        "properties": {
+          "dateTime": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "ISO 8601 本地或 UTC 日期时间字符串"
+          },
+          "timeZone": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "IANA 或 Windows 时区标识符（可选）"
+          }
+        }
+      },
+      "TodoReminderEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "dateTime"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "附加提醒稳定唯一 ID（不得为 primary）"
+          },
+          "dateTime": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "ISO 8601 本地或 UTC 提醒时间字符串"
+          },
+          "timeZone": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "IANA 或 Windows 时区标识符（可选）"
+          }
+        }
+      },
       "TodoTaskValue": {
         "type": "object",
         "additionalProperties": true,
@@ -4588,6 +4941,22 @@
               }
             ],
             "description": "任务标签数组（写入/导入时按原值无损同步，空数组或 null 表示清空；微软搬家时由源端 categories 映射而来）"
+          },
+          "isReminderOn": {
+            "type": "boolean",
+            "description": "是否开启提醒（关闭时客户端应同步移除 reminderDateTime 与 additionalReminders）"
+          },
+          "reminderDateTime": {
+            "$ref": "#/components/schemas/TodoDateTime",
+            "description": "主提醒时间（第 1 条提醒，向后兼容微软 To Do 与旧版本客户端；逻辑 ID 约定为 primary）"
+          },
+          "additionalReminders": {
+            "type": "array",
+            "maxItems": 4,
+            "description": "附加提醒数组（最多 4 条，与主提醒合计最多 5 条；仅 1 条提醒时客户端省略本字段）",
+            "items": {
+              "$ref": "#/components/schemas/TodoReminderEntry"
+            }
           },
           "attachments": {
             "type": "array",
@@ -4756,6 +5125,12 @@
               }
             ],
             "description": "服务端持有的不可变创建时间（UTC ISO-8601）；历史迁移前记录为 null"
+          },
+          "lastActivityAt": {
+            "type": "string",
+            "format": "date-time",
+            "readOnly": true,
+            "description": "最近一次任务内容、重要性或状态变化的时间。整理清单、标签、排序和排期不改变此值。旧记录或旧回执缺失时按 updatedAt 处理。"
           },
           "updatedAt": {
             "type": "string",
@@ -5032,6 +5407,14 @@
               }
             ],
             "description": "可选历史创建时间（不晚于服务端当前时间 + 5 分钟，超出当前时间部分按当前时间截断）"
+          },
+          "lastActivityAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "仅导入新任务时可选。按历史修改时间的规则校验并限制在创建和修改时间之间，省略时使用 updatedAt。"
           },
           "updatedAt": {
             "oneOf": [
@@ -6545,6 +6928,12 @@
           "createdAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "lastActivityAt": {
+            "type": "string",
+            "format": "date-time",
+            "readOnly": true,
+            "description": "最近一次任务内容、重要性或状态变化的时间。整理清单、标签、排序和排期不改变此值。旧记录或旧回执缺失时按 updatedAt 处理。"
           },
           "updatedAt": {
             "type": "string",

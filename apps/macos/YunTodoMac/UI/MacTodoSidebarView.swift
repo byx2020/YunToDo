@@ -9,7 +9,6 @@ struct MacTodoSidebarView: View {
     let onRenameList: (TodoListItem) -> Void
     let onDeleteList: (TodoListItem) -> Void
     let onCopyListToShared: (TodoListItem) -> Void
-    let onAssignListGroup: (TodoListItem, TodoListGroupRef?) -> Void
     let onRequestNewGroupForList: (TodoListItem) -> Void
     let onRenameGroup: (TodoListGroupRef) -> Void
     let onUngroup: (TodoListGroupRef) -> Void
@@ -19,9 +18,12 @@ struct MacTodoSidebarView: View {
     let onUndoPayload: (UndoBannerPayload) -> Void
 
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(MacSettingsNavigation.self) private var settingsNavigation: MacSettingsNavigation?
+    @FocusState private var isSidebarFocused: Bool
     @State private var navigationWidth: CGFloat?
     @State private var dropTargetedTaskKey: String? = nil
+    @State private var dropTargetedGroupId: String? = nil
     @State private var copiedLoginLink = false
     @State private var copiedLoginLinkResetTask: Task<Void, Never>?
     @AppStorage("yunle.todo.macos.sharedSectionCollapsed")
@@ -38,11 +40,7 @@ struct MacTodoSidebarView: View {
         let authSnapshot = container.authSnapshot
         let today = Date()
         let counts = TodoOverviewCounts(tasks: snapshot.tasks, today: today, myDayStrategy: myDayStrategy)
-        let groupBuckets = ListGroupPreferencesStore.buildBuckets(
-            lists: snapshot.lists,
-            prefs: snapshot.groupPreferences
-        )
-        let ungroupedLists = snapshot.lists.filter { $0.value.groupId == nil }
+        let layout = ListSidebarLayout(snapshot: snapshot)
         let guestPendingCount = authSnapshot.status == .authenticated
             ? container.repository.localGuestMigratableCount()
             : 0
@@ -81,18 +79,11 @@ struct MacTodoSidebarView: View {
                 sidebarPersonalRow(
                     filter: .inbox,
                     count: counts.inbox,
-                    badgeTone: .secondary
-                )
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(dropTargetedTaskKey == "inbox" ? TodoColors.accent.opacity(0.16) : .clear)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(dropTargetedTaskKey == "inbox" ? TodoColors.accent.opacity(0.6) : .clear, lineWidth: 1)
+                    badgeTone: .secondary,
+                    isDropTargeted: dropTargetedTaskKey == "inbox"
                 )
                 .dropDestination(for: String.self) { items, _ in
-                    handleTaskOrListDrop(items: items, ontoListId: nil, groupOfList: nil)
+                    handleTaskDrop(items: items, ontoListId: nil)
                 } isTargeted: { targeted in
                     if targeted {
                         dropTargetedTaskKey = "inbox"
@@ -107,35 +98,19 @@ struct MacTodoSidebarView: View {
             }
 
             Section {
-                ForEach(Array(groupBuckets.enumerated()), id: \.element.group.id) { index, bucket in
-                    groupHeaderRow(
-                        bucket: bucket,
-                        index: index,
-                        total: groupBuckets.count,
-                        allBuckets: groupBuckets,
-                        listCounts: counts.byList
-                    )
-                    if !bucket.isCollapsed {
-                        ForEach(bucket.lists) { list in
-                            customListSidebarRow(
-                                list: list,
-                                listCounts: counts.byList,
-                                authSnapshot: authSnapshot,
-                                groupBuckets: groupBuckets,
-                                indented: true
-                            )
-                        }
+                ForEach(layout.rows) { row in
+                    switch row {
+                    case .group(let bucket):
+                        groupHeaderRow(bucket: bucket, layout: layout, listCounts: counts.byList)
+                    case .list(let list):
+                        listRow(list, layout: layout, listCounts: counts.byList)
                     }
                 }
-
-                ForEach(ungroupedLists) { list in
-                    customListSidebarRow(
-                        list: list,
-                        listCounts: counts.byList,
-                        authSnapshot: authSnapshot,
-                        groupBuckets: groupBuckets,
-                        indented: false
-                    )
+                .dropDestination(for: SidebarDrag.self) { items, offset in
+                    guard let drag = items.first else { return }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                        _ = layout.insert(drag, at: offset, repository: container.repository)
+                    }
                 }
             } header: {
                 HStack {
@@ -150,7 +125,7 @@ struct MacTodoSidebarView: View {
                     .buttonStyle(.borderless)
                     .help("新建清单 (⇧⌘N)")
                 }
-                .padding(.trailing, 8)
+                .padding(.trailing, 14)
             }
 
             if !hasSharedLists {
@@ -158,6 +133,7 @@ struct MacTodoSidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .focused($isSidebarFocused)
         // A non-overlay scrollbar reduces the space available to sidebar rows.
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.containerSize.width
@@ -165,18 +141,20 @@ struct MacTodoSidebarView: View {
             navigationWidth = width > 0 ? width : nil
         }
 
-        VStack(spacing: 0) {
-            VStack(spacing: 12) {
-                accountHeader(authSnapshot: authSnapshot, snapshot: snapshot, guestPendingCount: guestPendingCount)
-                searchField
+        navigation
+            .macTopSafeAreaBar(spacing: 0) {
+                VStack(spacing: 10) {
+                    accountHeader(authSnapshot: authSnapshot, snapshot: snapshot, guestPendingCount: guestPendingCount)
+                        .padding(.leading, 2)
+                        .padding(.trailing, 6)
+                    searchField
+                }
+                .padding(.horizontal, 10)
+                .frame(maxWidth: navigationWidth)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 2)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: navigationWidth)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 6)
-            .padding(.bottom, 8)
-            navigation
-        }
     }
 
     private var searchField: some View {
@@ -204,8 +182,8 @@ struct MacTodoSidebarView: View {
                 .accessibilityLabel("清除搜索")
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 32)
+        .padding(.horizontal, 9)
+        .frame(height: 30)
         .macInputSurface(isFocused: isSearchFocused.wrappedValue)
         .help("在当前视图中搜索待办 (⌘F)")
     }
@@ -217,21 +195,24 @@ struct MacTodoSidebarView: View {
                 if hasSharedLists {
                     if !isSharedSectionCollapsed {
                         ForEach(container.sharedListsStore.lists) { shared in
+                            let isSelected = activeRoute == .shared(shared.id)
                             Label {
                                 HStack {
                                     Text(shared.title)
+                                        .fontWeight(isSelected ? .medium : .regular)
                                         .lineLimit(1)
                                     Spacer()
                                     if shared.activeTaskCount > 0 {
                                         Text("\(shared.activeTaskCount)")
                                             .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(MacRowTint(color: .secondary))
                                     }
                                 }
                             } icon: {
                                 Image(systemName: "person.2.fill")
                                     .foregroundStyle(MacRowTint(color: TodoColors.inboxTeal))
                             }
+                            .modifier(MacSidebarRowHighlight(selected: isSelected, focused: isSidebarFocused))
                             .tag(WorkspaceRoute.shared(shared.id))
                         }
                     }
@@ -297,7 +278,7 @@ struct MacTodoSidebarView: View {
                     .help("新建共享清单")
                 }
             }
-            .padding(.trailing, 8)
+            .padding(.trailing, 14)
         }
     }
 
@@ -312,58 +293,66 @@ struct MacTodoSidebarView: View {
     @ViewBuilder
     private func groupHeaderRow(
         bucket: TodoListGroupBucket,
-        index: Int,
-        total: Int,
-        allBuckets: [TodoListGroupBucket],
+        layout: ListSidebarLayout,
         listCounts: [String: Int]
     ) -> some View {
         let collapsed = bucket.isCollapsed
         let openCount = collapsed ? bucket.openTaskCount(listCounts: listCounts) : 0
-        Button {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                container.repository.toggleListGroupCollapsed(groupId: bucket.group.id)
-            }
-        } label: {
-            Label {
-                HStack(spacing: 4) {
-                    Text(bucket.group.name)
-                        .lineLimit(1)
-                    disclosureIndicator(collapsed: collapsed)
-                    Spacer()
-                    if collapsed && openCount > 0 {
-                        Text("\(openCount)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
+        let targeted = dropTargetedGroupId == bucket.id
+        let drag = SidebarDrag.group(id: bucket.id, uid: container.repository.activeUid)
+        Label {
+            HStack(spacing: 4) {
+                Text(bucket.group.name)
+                    .lineLimit(1)
+                disclosureIndicator(collapsed: collapsed)
+                Spacer()
+                if targeted {
+                    Text("移入")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(TodoColors.accent)
+                } else if collapsed && openCount > 0 {
+                    Text("\(openCount)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
-            } icon: {
-                Image(systemName: "folder")
-                    .foregroundStyle(.secondary)
             }
-            .contentShape(Rectangle())
+        } icon: {
+            Image(systemName: targeted ? "folder.badge.plus" : "folder")
+                .foregroundStyle(targeted ? TodoColors.accent : Color.secondary)
         }
-        .buttonStyle(.plain)
-        .draggable("group:\(bucket.group.id)")
-        .dropDestination(for: String.self) { items, _ in
-            handleDrop(items: items, ontoGroup: bucket, allBuckets: allBuckets)
+        // Only the center of a folder accepts a list. Its edges belong to the insertion line.
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(height: 14)
+        .contentShape(Rectangle())
+        .dropDestination(for: SidebarListDrag.self) { items, _ in
+            guard let item = items.first else { return false }
+            return move(.list(item), to: bucket.id, before: nil)
+        } isTargeted: { targeted in
+            if targeted {
+                dropTargetedGroupId = bucket.id
+            } else if dropTargetedGroupId == bucket.id {
+                dropTargetedGroupId = nil
+            }
         }
+        .frame(minHeight: 24)
+        .contentShape(Rectangle())
+        .background(MacSidebarGroupClick { toggleGroup(bucket.id) }.allowsHitTesting(false))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text("\(bucket.group.name)，\(collapsed ? "已折叠" : "已展开")"))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { toggleGroup(bucket.id) }
+        .accessibilityActions { moveActions(drag, siblings: layout.roots) }
+        .modifier(MacSidebarRowHighlight(selected: false, focused: false, isDropTargeted: targeted))
+        .accessibilityIdentifier("mac_sidebar_group_\(bucket.id)")
+        .draggable(drag)
         .contextMenu {
             Button("在此分组新建清单") {
                 onCreateList(bucket.group)
             }
-            if index > 0 {
-                Button("上移分组") {
-                    container.repository.moveListGroup(groupId: bucket.group.id, direction: -1)
-                }
-            }
-            if index < total - 1 {
-                Button("下移分组") {
-                    container.repository.moveListGroup(groupId: bucket.group.id, direction: 1)
-                }
-            }
-            if total > 1 {
+            moveActions(drag, siblings: layout.roots)
+            if layout.groups.count > 1 {
                 Button("调整分组顺序…") {
-                    onOpenReorderGroups(allBuckets)
+                    onOpenReorderGroups(layout.groups)
                 }
             }
             Divider()
@@ -376,41 +365,33 @@ struct MacTodoSidebarView: View {
         }
     }
 
-    @ViewBuilder
-    private func customListSidebarRow(
-        list: TodoListItem,
-        listCounts: [String: Int],
-        authSnapshot: AuthSnapshot,
-        groupBuckets: [TodoListGroupBucket],
-        indented: Bool
+    private func toggleGroup(_ id: String) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            container.repository.toggleListGroupCollapsed(groupId: id)
+        }
+    }
+
+    private func listRow(
+        _ list: TodoListItem,
+        layout: ListSidebarLayout,
+        listCounts: [String: Int]
     ) -> some View {
-        let count = listCounts[list.id, default: 0]
-        let listGroupRef: TodoListGroupRef? = {
-            if let groupId = list.value.groupId,
-               let bucket = groupBuckets.first(where: { $0.group.id == groupId })
-            {
-                return bucket.group
-            }
-            return nil
-        }()
-        sidebarPersonalRow(
+        let drag = SidebarListDrag(listId: list.id, uid: container.repository.activeUid)
+        return sidebarPersonalRow(
             filter: .customList(list.id),
             titleOverride: list.value.title,
-            count: count,
-            badgeTone: .secondary
+            count: listCounts[list.id, default: 0],
+            badgeTone: .secondary,
+            indented: list.sidebarGroup?.id != nil,
+            isDropTargeted: dropTargetedTaskKey == list.id
         )
-        .padding(.leading, indented ? 10 : 0)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(dropTargetedTaskKey == list.id ? TodoColors.accent.opacity(0.16) : .clear)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(dropTargetedTaskKey == list.id ? TodoColors.accent.opacity(0.6) : .clear, lineWidth: 1)
-        )
-        .draggable("list:\(list.id)")
+        .accessibilityIdentifier("mac_sidebar_list_\(list.id)")
+        .accessibilityActions {
+            moveActions(.list(drag), groupId: list.sidebarGroup?.id, siblings: layout.siblings(in: list.sidebarGroup?.id))
+        }
+        .draggable(drag)
         .dropDestination(for: String.self) { items, _ in
-            handleTaskOrListDrop(items: items, ontoListId: list.id, groupOfList: listGroupRef)
+            handleTaskDrop(items: items, ontoListId: list.id)
         } isTargeted: { targeted in
             if targeted {
                 dropTargetedTaskKey = list.id
@@ -422,98 +403,115 @@ struct MacTodoSidebarView: View {
             Button("重命名清单") {
                 onRenameList(list)
             }
-            Menu("移动到分组") {
-                if list.value.groupId != nil {
-                    Button("移出分组") {
-                        onAssignListGroup(list, nil)
+            let groupId = list.sidebarGroup?.id
+            moveActions(.list(drag), groupId: groupId, siblings: layout.siblings(in: groupId))
+            if !layout.groups.isEmpty {
+                Menu("移到分组上方") {
+                    ForEach(layout.groups) { bucket in
+                        Button(bucket.group.name) {
+                            move(.list(drag), before: .group(bucket.id))
+                        }
+                        .accessibilityIdentifier("mac_sidebar_place_before_\(bucket.id)")
                     }
-                    Divider()
                 }
-                ForEach(groupBuckets) { bucket in
-                    Button {
-                        onAssignListGroup(list, bucket.group)
-                    } label: {
-                        HStack {
-                            Text(bucket.group.name)
-                            if list.value.groupId == bucket.group.id {
-                                Image(systemName: "checkmark")
-                            }
+                .accessibilityIdentifier("mac_sidebar_place_before_group")
+            }
+            listActions(list, drag: .list(drag), layout: layout)
+        }
+    }
+
+    @ViewBuilder
+    private func moveActions(
+        _ drag: SidebarDrag, groupId: String? = nil, siblings: [ListSidebarItemID]
+    ) -> some View {
+        if let index = siblings.firstIndex(of: drag.id) {
+            let isGroup = drag.id.groupID != nil
+            if index > 0 {
+                Button(isGroup ? "上移分组" : "上移清单") {
+                    move(drag, to: groupId, before: siblings[index - 1])
+                }
+                .accessibilityIdentifier(isGroup ? "mac_sidebar_group_move_up" : "mac_sidebar_list_move_up")
+            }
+            if index + 1 < siblings.count {
+                Button(isGroup ? "下移分组" : "下移清单") {
+                    move(drag, to: groupId, before: index + 2 < siblings.count ? siblings[index + 2] : nil)
+                }
+                .accessibilityIdentifier(isGroup ? "mac_sidebar_group_move_down" : "mac_sidebar_list_move_down")
+            }
+        }
+    }
+
+    @discardableResult
+    private func move(_ drag: SidebarDrag, to groupId: String? = nil, before next: ListSidebarItemID?) -> Bool {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            drag.move(to: groupId, before: next, repository: container.repository)
+        }
+    }
+
+    @ViewBuilder
+    private func listActions(
+        _ list: TodoListItem,
+        drag: SidebarDrag,
+        layout: ListSidebarLayout
+    ) -> some View {
+        Menu("移动到分组") {
+            if let groupId = list.sidebarGroup?.id {
+                Button("移出分组") {
+                    move(drag, before: layout.itemAfterGroup(groupId))
+                }
+                Divider()
+            }
+            ForEach(layout.groups) { bucket in
+                Button {
+                    if list.sidebarGroup?.id != bucket.id {
+                        move(drag, to: bucket.id, before: nil)
+                    }
+                } label: {
+                    HStack {
+                        Text(bucket.group.name)
+                        if list.sidebarGroup?.id == bucket.group.id {
+                            Image(systemName: "checkmark")
                         }
                     }
                 }
-                if !groupBuckets.isEmpty {
-                    Divider()
-                }
-                Button("新建分组…") {
-                    onRequestNewGroupForList(list)
-                }
             }
-            if authSnapshot.status == .authenticated {
-                Button("复制为共享清单…") {
-                    onCopyListToShared(list)
-                }
+            if !layout.groups.isEmpty {
+                Divider()
             }
-            Divider()
-            Button("删除清单", role: .destructive) {
-                onDeleteList(list)
+            Button("新建分组…") {
+                onRequestNewGroupForList(list)
             }
+        }
+        if container.authSnapshot.status == .authenticated {
+            Button("复制为共享清单…") {
+                onCopyListToShared(list)
+            }
+        }
+        Divider()
+        Button("删除清单", role: .destructive) {
+            onDeleteList(list)
         }
     }
 
-    private func handleDrop(items: [String], ontoGroup targetBucket: TodoListGroupBucket, allBuckets: [TodoListGroupBucket]) -> Bool {
-        guard let payload = items.first else { return false }
-        if payload.hasPrefix("group:") {
-            let draggedGroupId = String(payload.dropFirst("group:".count))
-            guard draggedGroupId != targetBucket.group.id else { return false }
-            let currentIds = allBuckets.map(\.group.id)
-            guard let sourceIdx = currentIds.firstIndex(of: draggedGroupId),
-                  let targetIdx = currentIds.firstIndex(of: targetBucket.group.id)
-            else {
-                return false
-            }
-            var reordered = currentIds
-            let moved = reordered.remove(at: sourceIdx)
-            reordered.insert(moved, at: targetIdx)
-            container.repository.reorderListGroups(orderedIds: reordered)
-            return true
-        }
-        if payload.hasPrefix("list:") {
-            let listId = String(payload.dropFirst("list:".count))
-            _ = container.repository.setListGroup(listId: listId, group: targetBucket.group)
-            return true
-        }
-        return false
-    }
+    private func handleTaskDrop(items: [String], ontoListId targetListId: String?) -> Bool {
+        guard let payload = items.first, payload.hasPrefix("task:") else { return false }
+        let taskId = String(payload.dropFirst("task:".count))
+        let repo = container.repository
+        guard let task = repo.getTask(taskId: taskId) else { return false }
+        let previousListId = task.value.listId
+        let originatingUid = repo.activeUid
+        guard previousListId != targetListId,
+              repo.updateTask(taskId: taskId, listId: .set(targetListId)) != nil
+        else { return false }
 
-    private func handleTaskOrListDrop(items: [String], ontoListId targetListId: String?, groupOfList: TodoListGroupRef?) -> Bool {
-        guard let payload = items.first else { return false }
-        if payload.hasPrefix("task:") {
-            let taskId = String(payload.dropFirst("task:".count))
-            guard let task = container.repository.getTask(taskId: taskId) else { return false }
-            let previousListId = task.value.listId
-            guard previousListId != targetListId else { return false }
-            let originatingUid = container.repository.activeUid
-            if container.repository.updateTask(taskId: taskId, listId: .set(targetListId)) != nil {
-                TodoFeedbackEngine.shared.playLightTap()
-                let targetName = targetListId.flatMap { id in
-                    container.repository.snapshot.lists.first(where: { $0.id == id })?.value.title
-                } ?? "收集箱"
-                onUndoPayload(UndoBannerPayload(
-                    originatingUid: originatingUid,
-                    message: "已将「\(task.value.title)」移至「\(targetName)」",
-                    restoreAction: .movedList(taskId: taskId, previousListId: previousListId)
-                ))
-                return true
-            }
-            return false
-        }
-        if payload.hasPrefix("list:"), let groupOfList {
-            let draggedListId = String(payload.dropFirst("list:".count))
-            guard draggedListId != targetListId else { return false }
-            _ = container.repository.setListGroup(listId: draggedListId, group: groupOfList)
-            return true
-        }
-        return false
+        TodoFeedbackEngine.shared.playLightTap()
+        let targetName = repo.snapshot.listTitle(byId: targetListId) ?? "收集箱"
+        onUndoPayload(UndoBannerPayload(
+            originatingUid: originatingUid,
+            message: "已将「\(task.value.title)」移至「\(targetName)」",
+            restoreAction: .movedList(taskId: taskId, previousListId: previousListId)
+        ))
+        return true
     }
 
     @ViewBuilder
@@ -521,11 +519,15 @@ struct MacTodoSidebarView: View {
         filter: TodoFilter,
         titleOverride: String? = nil,
         count: Int,
-        badgeTone: Color
+        badgeTone: Color,
+        indented: Bool = false,
+        isDropTargeted: Bool = false
     ) -> some View {
+        let isSelected = activeRoute == .personal(filter)
         Label {
             HStack {
                 Text(titleOverride ?? filter.displayTitle(lists: container.repository.snapshot.lists))
+                    .fontWeight(isSelected ? .medium : .regular)
                     .lineLimit(1)
                 Spacer()
                 if count > 0 {
@@ -538,6 +540,12 @@ struct MacTodoSidebarView: View {
             Image(systemName: filter.symbolName)
                 .foregroundStyle(MacRowTint(color: MacTodoFilterHelper.tint(for: filter)))
         }
+        .padding(.leading, indented ? 12 : 0)
+        .modifier(MacSidebarRowHighlight(
+            selected: isSelected,
+            focused: isSidebarFocused,
+            isDropTargeted: isDropTargeted
+        ))
         .tag(WorkspaceRoute.personal(filter))
     }
 
@@ -554,7 +562,7 @@ struct MacTodoSidebarView: View {
                         displayName: authSnapshot.displayName,
                         uid: uid,
                         avatarUrl: authSnapshot.avatarUrl,
-                        size: 36
+                        size: 34
                     )
                     .id(uid)
                     .accessibilityHidden(true)

@@ -44,7 +44,7 @@ Android、iOS 和 macOS 在重启前仍使用原服务，此时可点「撤销�
 | 模式 (`AUTH_MODE`) | 适用场景 | 工作方式 |
 |---|---|---|
 | `self-hosted` | 个人或家庭自建实例 | 内置 OAuth2 S256 PKCE 授权服务（`/api/auth/oauth2/authorize|token|userinfo`）与账号中心（`/api/auth/account`）；默认仅管理员可登录（由环境变量初始化），配置 `INVITE_CODE` 后开启家庭邀请码新用户注册（受 `MAX_USERS` 上限保护）。清空 `INVITE_CODE` 会关闭新成员注册，已注册成员仍保留登录能力（如需停用成员可设置 `users.disabled_at`）。使用内置 SQLite / D1 存储。 |
-| `external` | 官方 `todo-api.yunle.fun` 或第三方 OIDC Provider 独立部署 | 通过 JWKS 验证外部 Bearer JWT（默认对齐 `https://auth.yunle.fun/api/auth` 的 `EdDSA` `at+jwt`、`azp === client_id`、5 分钟有效期、`EXTERNAL_ALLOWED_CLIENT_IDS` 白名单、账号状态校验以及 fail-closed 的 `ALLOWED_SUBJECTS` 准入控制；`AUTH_ORIGIN` 默认随 `EXTERNAL_AUTH_ISSUER` 推导）。若显式设置了 `EXTERNAL_ALLOWED_CLIENT_IDS` 则始终优先采用显式白名单；否则在未开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true`、非官方/自定义 OIDC 或关闭强校验时回退至静态 8 客户端白名单（含 `todo-cli`；自建模式可通过 `CLI_REDIRECT_URI` 覆盖其回环回调地址 `http://127.0.0.1:43821/oauth/callback`），仅在显式开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true` 且满足官方 issuer + 官方 resource + 强校验全开时才将客户端准入委托给所配置的实时状态端点（状态端点返回 HTTP `400` 或 `{ active: false }` 时仅按当前请求拒绝 `403` 且不触发冷却，其余非 `2xx` HTTP 状态、超时、网络故障或非法 JSON 返回 `503` 并触发 1 秒共享冷却保护，详见 [docs/api.md](./api.md)）。支持配置 `DATABASE_URL` / `TODO_SYNC_DATABASE_URL` 直连现网 PostgreSQL（调用 `todo_sync.*` 存储过程与 RLS，包含 `/v1/todos/import/preview` 与 `/v1/todos/import/apply`），亦可注入自定义 `TodoStore`。 |
+| `external` | 官方 `todo-api.yunle.fun` 或第三方 OIDC Provider 独立部署 | 通过 JWKS 验证外部 Bearer JWT（默认对齐 `https://auth.yunle.fun/api/auth` 的 `EdDSA` `at+jwt`、`azp === client_id`、5 分钟有效期、`EXTERNAL_ALLOWED_CLIENT_IDS` 白名单、账号状态校验以及 fail-closed 的 `ALLOWED_SUBJECTS` 准入控制；`AUTH_ORIGIN` 默认随 `EXTERNAL_AUTH_ISSUER` 推导）。若显式设置了 `EXTERNAL_ALLOWED_CLIENT_IDS` 则始终优先采用显式白名单；否则在未开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true`、非官方/自定义 OIDC 或关闭强校验时回退至静态 9 客户端白名单（含 `todo-cli`、`bot-server`；自建模式可通过 `CLI_REDIRECT_URI` 覆盖其回环回调地址 `http://127.0.0.1:43821/oauth/callback`），仅在显式开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true` 且满足官方 issuer + 官方 resource + 强校验全开时才将客户端准入委托给所配置的实时状态端点（状态端点返回 HTTP `400` 或 `{ active: false }` 时仅按当前请求拒绝 `403` 且不触发冷却，其余非 `2xx` HTTP 状态、超时、网络故障或非法 JSON 返回 `503` 并触发 1 秒共享冷却保护，详见 [docs/api.md](./api.md)）。支持配置 `DATABASE_URL` / `TODO_SYNC_DATABASE_URL` 直连现网 PostgreSQL（调用 `todo_sync.*` 存储过程与 RLS，包含 `/v1/todos/import/preview` 与 `/v1/todos/import/apply`），亦可注入自定义 `TodoStore`。 |
 
 ---
 
@@ -207,13 +207,15 @@ pnpm macos:build
 官方线上仍保持分离架构：前端 SPA（`todo.yunle.fun`）部署在 EdgeOne Makers（绑定 `edgeone-release` 分支的 Git 关联项目 `yunlefun-todo`，关闭预览自动部署；不直接关联 `main`），通过 [`.github/workflows/release-web.yml`](../.github/workflows/release-web.yml) 走 `web-v*` tag 或手动 `workflow_dispatch`（仅限 `main` 分支）晋升发布；后端（`todo-api.yunle.fun`）作为广州主机上的独立 Hono 容器对接现有 PostgreSQL `yunlefun_todos`（`todo_sync.*`）。
 
 > **官方 Web 发布流程（`web-v*` → `edgeone-release` → EdgeOne Makers）**：
-> 1. **顺序铁律**：**先执行 PostgreSQL 迁移 → 再升级并从大陆验收 `yunlefun-todo` 容器 → 最后晋升 Web**。
+> 1. **顺序铁律**：**先执行 PostgreSQL 迁移 → 再升级并从大陆验收云待办网关与主实例 → 最后晋升 Web**。
 > 2. **触发方式**（二选一）：
 >    - 推送单个语义化标签：`git tag -a web-v1.x.y <validated-main-sha> -m "Web 1.x.y" && git push origin refs/tags/web-v1.x.y`（一次只推一枚标签，GitHub 对同时推送超过 3 枚标签不会触发 push 事件）。
 >    - 或在 GitHub Actions 手动运行 **Release Web (Promote to EdgeOne Makers)**（`main` 分支；`dry_run=true` 可从任意分支只跑校验与留存 CI 制品）。
 > 3. **双 Job 最小权限**：`validate` Job 以只读权限（`contents: read`、`persist-credentials: false`）校验标签/祖先关系及 Web `eslint` / 路由同步校验 / `typecheck` / `test` / `build` 并上传 14 天诊断制品；`promote` Job（`contents: write`）确认提交位于 `origin/main` 祖先链后，仅以 fast-forward 推送 `<sha>:refs/heads/edgeone-release`。
 > 4. **Makers 构建参数**：根目录 `./`、Node.js `24.18.0`、生产分支 `edgeone-release`、预览自动部署关闭、`installCommand` 为 `pnpm install --frozen-lockfile --filter @yunlefun/todo-web...`、`buildCommand` 为 `pnpm build`、`outputDirectory` 为 `apps/web/dist`；官方生产不配置 `VITE_TODO_*_ORIGIN` 覆盖变量，确保根 `edgeone.json` 的 CSP 与响应头规则一致生效。
 > 5. **验收与回滚**：GitHub Actions 通过仅代表已晋升至 `edgeone-release`（**Promoted**）；须在 EdgeOne Makers 确认构建成功并从大陆核验 `/`、`/assets/*.js`、`/sw.js`、`/manifest.webmanifest` 与 3 个回调路径的隐私响应头。紧急回滚走 Makers 控制台历史部署回滚；永久回滚在 `main` 上 `git revert` 后打新 `web-v*` 标签（严禁对 `edgeone-release` 强推）。重推相同 SHA 若需重建，直接在 Makers 控制台触发重部署。
+
+自 2026-12-29 起，`yunlefun-todo:9000` 是公网和 Bot 共用的 HAProxy 入口。常驻实例为 `yunlefun-todo-blue`。发布期间自动启动旧版 `yunlefun-todo-green` 接流，待新版健康并通过接流验证后回收。SSE 客户端可能重连。先运行 `pnpm dokploy status todo`，按[云待办发布手册](https://github.com/YunLeFun/infra/blob/main/todo/README.md) 执行 stage、promote 或 rollback。禁止直接重建 resource，旧发布配置已失效。
 
 广州生产环境由 Dokploy 的 `yunlefun-auth-hhup5l` 项目管理，Compose 文件位于 `/etc/dokploy/compose/yunlefun-auth-hhup5l/code/docker-compose.yml`。自 2026-12-16 起，认证与待办分别拥有独立网络空间。发布前核对 Dokploy 部署源和当前镜像，发布后从网关检查 `/health` 返回 200、匿名请求 `/v1/todos/sync` 返回 401，并验证账号状态查询。详见[认证发布与待办联动操作手册](https://github.com/YunLeFun/infra/blob/main/docs/runbook.md#广州认证发布与待办-api-联动)。
 
@@ -250,8 +252,8 @@ pnpm server:artifact
 > 2. **环境变量**：当配置了 `TODO_MEMBERSHIP_AUTHORITY_URL` + `TODO_MEMBERSHIP_AUTHORITY_SECRET`（推荐 `http://yunlefun-main-api:3816/internal/v1/finance/membership-authority`，向后兼容 `STORAGE_MEMBERSHIP_NATIVE_URL` `/internal/v1/finance/storage-membership` + `TODO_MEMBERSHIP_NATIVE_TOKEN` / `STORAGE_MEMBERSHIP_NATIVE_TOKEN`）、`AUTH_STATUS_URL` + `AUTH_STATUS_SECRET` 或 `TODO_ATTACHMENT_QUOTA_URL` + `TODO_ATTACHMENT_QUOTA_SECRET` 时，`TODO_ENFORCE_MEMBERSHIP` 默认开启；默认限制与引导参数为 `TODO_FREE_MAX_TASKS=2000`、`TODO_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS=60`、`TODO_MEMBERSHIP_URL=https://www.yunle.fun/pricing`。详见 [membership.md](./membership.md)。
 
 > **共享项目清单与标签字段迁移（SQLite / D1 / PostgreSQL 增量迁移）**：
-> 1. **Docker / Node SQLite**：进程启动自动按顺序应用到 `apps/server/migrations/0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`、`0011_todo_mutations_retention.sql`、`0012_todo_record_created_at.sql`。
-> 2. **Cloudflare D1**：通过 `wrangler d1 migrations apply <db> --remote` 按序应用 `0005_shared_lists.sql` ~ `0012_todo_record_created_at.sql`。
+> 1. **Docker / Node SQLite**：进程启动自动按顺序应用到 `apps/server/migrations/0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`、`0011_todo_mutations_retention.sql`、`0012_todo_record_created_at.sql`、`0013_todo_last_activity.sql`、`0014_shared_task_last_activity.sql`。
+> 2. **Cloudflare D1**：通过 `wrangler d1 migrations apply <db> --remote` 按序应用 `0005_shared_lists.sql` ~ `0012_todo_record_created_at.sql`、`0013_todo_last_activity.sql`、`0014_shared_task_last_activity.sql`。
 > 3. **PostgreSQL 生产库**（需以 schema owner `todo_sync_owner` 执行，含顶层 `created_at` 与无损时间戳修复函数 `20261224010000_todo_record_created_at_and_timestamp_repair.sql`）：
 >    ```bash
 >    TODO_SYNC_DATABASE_URL="postgresql://todo_sync_owner:<password>@10.0.0.3:5432/yunlefun_todo" \
@@ -275,7 +277,13 @@ pnpm server:artifact
 >      pnpm server:migrate:pg -- --only 20261221010000_shared_list_admin.sql
 >      pnpm server:migrate:pg -- --only 20261222010000_todo_completed_cleanup_and_mutations_retention.sql
 >      pnpm server:migrate:pg -- --only 20261224010000_todo_record_created_at_and_timestamp_repair.sql
+>      pnpm server:migrate:pg -- --only 20261228010000_simulation_cleanup.sql
+>      pnpm server:migrate:pg -- --only 20261229010000_task_last_activity.sql
+>      pnpm server:migrate:pg -- --only 20261229020000_todo_apply_replayed.sql
+>      pnpm server:migrate:pg -- --only 20261229030000_todo_patch_hash.sql
 >    ```
+>    在启用 MCP 更新与完成工具前执行 `20261229030000_todo_patch_hash.sql`，确保跨午夜重试仍能识别原操作。SQLite 和 D1 复用原有回执表。
+>    注意：`20261229020000_todo_apply_replayed.sql` 是个人任务幂等重放识别及 MCP 重放副作用抑制（不重复触发 SSE / 推送）的前置迁移。
 >    个人回执裁剪与批量清理已完成待办还需在 SQLite/D1 侧应用 `0011_todo_mutations_retention.sql`（Node 本地 SQLite 启动自动应用；D1 通过 `wrangler d1 migrations apply` 应用）。
 >    可直接在 Docker Compose 的 `.env` 中覆盖防滥用上限变量（`docker-compose.yml` 已透传至容器）：`TODO_SHARED_MAX_OWNED_LISTS`（默认 `20`）、`TODO_SHARED_MAX_JOINED_LISTS`（`50`）、`TODO_SHARED_MAX_MEMBERS_PER_LIST`（`20`）、`TODO_SHARED_MAX_TASKS_PER_LIST`（`300`）、`TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST`（`5`）。使用方式见 [shared-lists.md](./shared-lists.md)。
 

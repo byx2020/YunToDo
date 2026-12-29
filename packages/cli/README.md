@@ -8,6 +8,14 @@
 - **跨进程锁保护 refresh_token 轮换**（避免多 Agent 并发刷新触发令牌家族吊销）
 - **随包附带 AI Skill**（`ylf-todo skill --install`）
 
+## 安装
+
+```bash
+pnpm add -g @yunlefun/todo
+# 或: npm install -g @yunlefun/todo
+# 或临时运行: npx @yunlefun/todo --help
+```
+
 ## 快速开始
 
 ```bash
@@ -46,13 +54,28 @@ ylf-todo bind <sharedListId> --tag saier
 ylf-todo skill --install
 
 # 6. 日常使用（默认作用于当前绑定；也可临时传 --personal / --inbox / --list <id>）
+ylf-todo bindings --json
+ylf-todo brief --limit 10 --json
 ylf-todo tasks
+ylf-todo tasks --all-scopes --compact --sort updated --limit 20 --json
+ylf-todo tasks --personal --my-day --compact
+ylf-todo search "水印" --compact --json
+ylf-todo show <id>   # 未绑定目录时自动跨个人+共享定位
+ylf-todo attachments <taskId> [--download] [--out <dir>] [--force]  # 个人待办附件只读查看与下载
 ylf-todo tasks --personal
 ylf-todo tasks --inbox
-ylf-todo add "买牛奶" --inbox
+ylf-todo add "买牛奶" --inbox --my-day
+ylf-todo add "复杂需求" --personal --note-file ./spec.md
+ylf-todo move <id> --to <personalListIdOrPrefix>   # 或 --to-inbox（仅个人待办）
+ylf-todo update <id> --personal --title "吃伊曲康唑胶囊" --due 2027-01-14 --remind 2027-01-14T12:30 --remind 2027-01-14T18:30 --repeat monthly:14 --step "第 1 天" --step "第 2 天"   # --remind 可重复，最多 5 个提醒
+ylf-todo update <id> --personal --my-day
+ylf-todo update <id> --personal --move-to inbox
 ylf-todo start <id>
-ylf-todo wait <id> --note-append "已实现水印插件导出，请试用确认" --link https://...
-ylf-todo done <id> --link https://github.com/YunYouJun/saier/pull/123
+ylf-todo wait <id> --note-append "已实现水印插件导出，请试用确认" --link https://... --step-check all
+ylf-todo wait <id> --note-append-file -   # 从 stdin 安全追加多行验收说明
+ylf-todo done <id> --link https://github.com/YunYouJun/saier/pull/123   # 个人重复待办会自动生成下一期
+ylf-todo update <id> --my-day --step-add "补测试" --step-check 1,2
+ylf-todo step <id> check 1 2 3   # 或 step <id> check all（remove 不支持 all）
 ylf-todo delete <id>   # 别名: rm；共享待办受服务端 canDelete 权限校验
 ylf-todo watch --json  # 订阅 /v1/todos/events SSE 实时变更事件流（可加 --once）
 ```
@@ -65,3 +88,23 @@ ylf-todo watch --json  # 订阅 /v1/todos/events SSE 实时变更事件流（可
 - `YLF_TODO_REDIRECT_URI`：覆盖回环回调地址（默认 `http://127.0.0.1:43821/oauth/callback`）
 - `YLF_TODO_TOKEN_STORE`：`auto`（默认，macOS 使用 Keychain）| `keychain` | `file`
 - `YLF_TODO_CONFIG_DIR`：覆盖配置目录（默认 `~/.config/ylf-todo`）
+
+## 发布与 OIDC Trusted Publishing
+
+`@yunlefun/todo` 通过 [`.github/workflows/release-cli.yml`](../../.github/workflows/release-cli.yml) 使用 **npm Trusted Publishing（OIDC，免长期 token）** 自动附带 provenance 发布：
+
+1. **首次新包引导发布（仅执行一次，需 WebAuthn/2FA）**：
+
+   ```bash
+   npm login
+   TMP=$(mktemp -d)
+   pnpm -C packages/cli pack --out "$TMP/package.tgz"
+   npm publish "$TMP/package.tgz" --access public
+   rm -rf "$TMP"
+   npm trust github @yunlefun/todo --repo YunLeFun/todo --file release-cli.yml --allow-publish
+   npm trust list @yunlefun/todo
+   ```
+
+   或在 npmjs.com 包页 **Settings → Trusted Publisher → GitHub Actions** 中填写 Organization `YunLeFun`、Repository `todo`、Workflow `release-cli.yml`、Environment 留空。
+
+2. **后续发版**：更新 `packages/cli/package.json` 的 `version` 并合入 `main` 后，推送 `cli-v<version>` 或 `@yunlefun/todo@<version>` tag（或手动触发 `release-cli.yml`）。

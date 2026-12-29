@@ -159,6 +159,7 @@ data class SharedTaskRecord(
     val createdAt: String,
     val updatedAt: String,
     val deletedAt: String? = null,
+    val lastActivityAt: String? = null,
 )
 
 data class SharedListSnapshot(
@@ -421,7 +422,7 @@ object SharedCopyProjection {
             if (v.attachments.isNotEmpty()) {
                 droppedAttachmentsCount += 1
             }
-            if (v.recurrence != null || v.isReminderOn || v.reminderDateTime != null) {
+            if (v.recurrence != null || v.isReminderOn || v.reminderDateTime != null || v.additionalReminders.isNotEmpty()) {
                 droppedRecurrenceCount += 1
             }
             if (v.myDayDate != null) {
@@ -879,6 +880,7 @@ object SharedListJson {
             createdAt = obj.optString("createdAt", ""),
             updatedAt = obj.optString("updatedAt", ""),
             deletedAt = optNullableString(obj, "deletedAt"),
+            lastActivityAt = optNullableString(obj, "lastActivityAt"),
         )
     }
 

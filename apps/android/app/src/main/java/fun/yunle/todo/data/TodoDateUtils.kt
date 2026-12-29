@@ -1,6 +1,7 @@
 package `fun`.yunle.todo.data
 
 import `fun`.yunle.todo.data.model.TodoDateTime
+import `fun`.yunle.todo.data.model.TodoTaskValue
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
@@ -166,7 +167,7 @@ object TodoDateUtils {
     }
 
     fun parseLocalDateTime(dt: TodoDateTime?): ZonedDateTime? {
-        val raw = dt?.dateTime?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val raw = dt?.dateTime?.trim()?.replace(' ', 'T')?.takeIf { it.isNotEmpty() } ?: return null
         val zone = resolveZoneId(dt.timeZone)
         runCatching { ZonedDateTime.parse(raw) }.getOrNull()?.let { return it }
         runCatching { Instant.parse(raw).atZone(zone) }.getOrNull()?.let { return it }
@@ -177,6 +178,12 @@ object TodoDateUtils {
             }
         }
         return runCatching { LocalDateTime.parse(raw).atZone(zone) }.getOrNull()
+    }
+
+    fun parseCompletedDateTime(dt: TodoDateTime?): ZonedDateTime? {
+        val raw = dt?.dateTime?.trim()?.replace(' ', 'T')?.takeIf { it.isNotEmpty() } ?: return null
+        val effectiveTz = dt.timeZone?.trim()?.takeIf { it.isNotEmpty() } ?: "UTC"
+        return parseLocalDateTime(TodoDateTime(dateTime = raw, timeZone = effectiveTz))
     }
 
     fun encodeLocalReminderDateTime(
@@ -196,6 +203,7 @@ object TodoDateUtils {
     fun formatReminderDisplay(
         dt: TodoDateTime?,
         now: ZonedDateTime = ZonedDateTime.now(),
+        omitDateMatchingDueKey: String? = null,
     ): String? {
         val parsed = parseLocalDateTime(dt) ?: return null
         val local = parsed.withZoneSameInstant(now.zone)
@@ -204,10 +212,31 @@ object TodoDateUtils {
         val todayStr = todayKey(today)
         val tomorrowStr = tomorrowKey(today)
         val timeStr = local.format(REMINDER_TIME_FORMAT)
+        if (!omitDateMatchingDueKey.isNullOrBlank() && dateKey == omitDateMatchingDueKey) return timeStr
         if (dateKey == todayStr) return "今天 $timeStr"
         if (dateKey == tomorrowStr) return "明天 $timeStr"
         val dayLabel = formatDueDisplay(dateKey, today)?.label ?: dateKey
         return "$dayLabel $timeStr"
+    }
+
+    fun formatTaskRemindersDisplay(
+        task: TodoTaskValue,
+        now: ZonedDateTime = ZonedDateTime.now(),
+        omitDateMatchingDueKey: String? = null,
+    ): String? {
+        val reminders = task.effectiveReminders()
+        if (reminders.isEmpty()) return null
+        val nowInstant = now.toInstant()
+        val chosen = reminders.firstOrNull { entry ->
+            val parsed = parseLocalDateTime(entry.asDateTime())
+            parsed != null && parsed.toInstant().isAfter(nowInstant)
+        } ?: reminders.last()
+        val base = formatReminderDisplay(
+            chosen.asDateTime(),
+            now = now,
+            omitDateMatchingDueKey = omitDateMatchingDueKey,
+        ) ?: return null
+        return if (reminders.size > 1) "$base +${reminders.size - 1}" else base
     }
 
     /**

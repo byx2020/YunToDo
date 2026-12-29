@@ -141,8 +141,10 @@ public sealed partial class MainWindow : Window
     private bool _isSharedListLoading;
     private SharedTaskRecord? _selectedSharedTask;
     private readonly Dictionary<string, TodoTaskViewMode> _sharedViewModeByListId = new(StringComparer.Ordinal);
-    private string? _draggingGroupId;
-    private string? _draggingListId;
+    private (SidebarItem Item, long Generation)? _sidebarDrag;
+    private readonly Dictionary<SidebarItem, Border> _sidebarMarkers = [];
+    private Border? _activeSidebarMarker;
+    private long _lastSidebarScrollMs;
     private string? _draggingTaskId;
     private Func<Task>? _bannerUndoAction;
     private string? _bannerUndoOriginatingSubject;
@@ -493,7 +495,7 @@ public sealed partial class MainWindow : Window
         return Task.CompletedTask;
     }
 
-    public Task HandleToastActionAsync(string action, string taskId, string? partitionToken = null)
+    public Task HandleToastActionAsync(string action, string taskId, string? partitionToken = null, string? reminderId = null)
     {
         DispatcherQueue.TryEnqueue(async () =>
         {
@@ -513,7 +515,7 @@ public sealed partial class MainWindow : Window
             if (string.Equals(action, "snooze15m", StringComparison.OrdinalIgnoreCase))
             {
                 if (matchesPartition)
-                    await ViewModel.SnoozeTaskReminderAsync(taskId, TimeSpan.FromMinutes(15));
+                    await ViewModel.SnoozeTaskReminderAsync(taskId, TimeSpan.FromMinutes(15), reminderId);
                 else if (string.IsNullOrEmpty(partitionToken))
                     RestoreAndActivate();
                 return;
@@ -786,6 +788,7 @@ public sealed partial class MainWindow : Window
             or nameof(TodoWorkspaceViewModel.CurrentViewTitle)
             or nameof(TodoWorkspaceViewModel.CurrentViewMode)
             or nameof(TodoWorkspaceViewModel.SortMode)
+            or nameof(TodoWorkspaceViewModel.IgnoreOrganizing)
             or nameof(TodoWorkspaceViewModel.MyDayDisplayMode)
             or nameof(TodoWorkspaceViewModel.InViewTagFilter)
             or nameof(TodoWorkspaceViewModel.UncategorizedCount)
@@ -1015,8 +1018,7 @@ public sealed partial class MainWindow : Window
                     SharedRefreshButton.IsEnabled = !_isSharedListLoading;
                     QuickAddBox.IsEnabled = true;
                     RebuildSharedMembersAvatars();
-                    SortModeButton.Visibility = Visibility.Collapsed;
-                    UpdateViewModeToggleVisual(isByTag);
+                    UpdateTaskViewMenu(isByTag, snapshot.List.Id);
                 }
 
                 if ((scopes & UiRefreshScope.TagFilterStrip) != 0)
@@ -1046,7 +1048,6 @@ public sealed partial class MainWindow : Window
                     QuickAddBox.IsEnabled = false;
                     SharedMembersAvatarPanel.Visibility = Visibility.Collapsed;
                     SortModeButton.Visibility = Visibility.Collapsed;
-                    UpdateViewModeToggleVisual(false);
                 }
 
                 if ((scopes & UiRefreshScope.TagFilterStrip) != 0)
@@ -1088,21 +1089,7 @@ public sealed partial class MainWindow : Window
                     ? Visibility.Visible
                     : Visibility.Collapsed;
                 MyDayStrategyButtonText.Text = MyDayDisplayModeResolver.GetShortLabel(ViewModel.MyDayDisplayMode);
-                SortModeButton.Visibility = Visibility.Visible;
-                SortModeButtonText.Text = ViewModel.SortMode == TodoSortMode.Default
-                    ? "排序"
-                    : GetSortModeLabel(ViewModel.SortMode);
-                foreach (var flyoutItem in SortModeFlyout.Items)
-                {
-                    if (flyoutItem is ToggleMenuFlyoutItem toggleItem
-                        && Enum.TryParse<TodoSortMode>(toggleItem.Tag as string, out var itemMode))
-                    {
-                        toggleItem.IsChecked = itemMode == ViewModel.SortMode;
-                    }
-                }
-                ViewModeToggleButton.Visibility = ViewModel.CurrentFilter == TodoSmartFilter.Planned
-                    ? Visibility.Collapsed
-                    : Visibility.Visible;
+                UpdateTaskViewMenu(isByTag);
                 AddExistingTasksButton.Visibility = ViewModel.CurrentFilter == TodoSmartFilter.CustomList && !string.IsNullOrWhiteSpace(ViewModel.SelectedListId)
                     ? Visibility.Visible
                     : Visibility.Collapsed;
@@ -1117,7 +1104,6 @@ public sealed partial class MainWindow : Window
                     PendingOutboxBadge.Visibility = Visibility.Collapsed;
                 }
 
-                UpdateViewModeToggleVisual(isByTag);
             }
 
             if ((scopes & UiRefreshScope.TagFilterStrip) != 0)
@@ -1849,10 +1835,40 @@ public sealed partial class MainWindow : Window
         return isSelected;
     }
 
-    private void UpdateViewModeToggleVisual(bool isByTag)
+    private void UpdateTaskViewMenu(bool isByTag, string? sharedListId = null)
     {
-        ViewModeToggleIcon.Glyph = isByTag ? "\uE8FD" : "\uE8EC";
-        ViewModeToggleText.Text = isByTag ? "平铺视图" : "按标签分组";
+        var sort = ViewModel.GetSortOptions(sharedListId);
+        var planned = sharedListId is null && ViewModel.CurrentFilter == TodoSmartFilter.Planned;
+        var groupVisibility = planned ? Visibility.Collapsed : Visibility.Visible;
+        SortModeButton.Visibility = Visibility.Visible;
+        var sortLabel = !planned && isByTag ? $"按标签 · {GetSortModeLabel(sort.Mode)}" : GetSortModeLabel(sort.Mode);
+        SortModeButtonText.Text = sort.Mode == TodoSortMode.Default && !isByTag ? "分组与排序" : sortLabel;
+        foreach (var entry in SortModeFlyout.Items)
+        {
+            if (entry is MenuFlyoutSeparator)
+            {
+                entry.Visibility = groupVisibility;
+                continue;
+            }
+            if (entry is not ToggleMenuFlyoutItem item || item.Tag is not string tag)
+                continue;
+            if (tag is "Flat" or "ByTag")
+            {
+                item.Visibility = groupVisibility;
+                item.IsChecked = (tag == "ByTag") == isByTag;
+            }
+            else if (tag == "IgnoreOrganizing")
+            {
+                item.Visibility = sort.Mode == TodoSortMode.Updated ? Visibility.Visible : Visibility.Collapsed;
+                item.IsChecked = sort.IgnoreOrganizing;
+            }
+            else if (Enum.TryParse<TodoSortMode>(tag, out var mode))
+            {
+                item.Visibility = sharedListId is not null && mode is (TodoSortMode.Default or TodoSortMode.Manual)
+                    ? Visibility.Collapsed : Visibility.Visible;
+                item.IsChecked = mode == sort.Mode;
+            }
+        }
     }
 
     private void RebuildSharedMembersAvatars()
@@ -2232,8 +2248,7 @@ public sealed partial class MainWindow : Window
         InspectorRetryBtn.Visibility = Visibility.Collapsed;
         SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
         _draggingTaskId = null;
-        _draggingListId = null;
-        _draggingGroupId = null;
+        EndSidebarDrag();
         ClearStatusBannerUndo();
     }
 
@@ -2283,8 +2298,7 @@ public sealed partial class MainWindow : Window
     {
         if (e.Items.FirstOrDefault() is TaskRowViewModel { PersonalTask: { } personalTask })
         {
-            _draggingGroupId = null;
-            _draggingListId = null;
+            EndSidebarDrag();
             _draggingTaskId = personalTask.Id;
             e.Data.RequestedOperation = DataPackageOperation.Move;
             e.Data.SetText($"task:{personalTask.Id}");
@@ -2294,6 +2308,7 @@ public sealed partial class MainWindow : Window
     private void OnPersonalTaskDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
     {
         _draggingTaskId = null;
+        ClearSidebarMarker();
     }
 
     private void OnInboxNavDragOver(object sender, DragEventArgs e)
@@ -2556,6 +2571,7 @@ public sealed partial class MainWindow : Window
             InspectorReminderPickers.Visibility = ViewModel.DraftReminderEnabled ? Visibility.Visible : Visibility.Collapsed;
             InspectorReminderDatePicker.Date = ViewModel.DraftReminderDate;
             InspectorReminderTimePicker.Time = ViewModel.DraftReminderTime;
+            RebuildInspectorAdditionalRemindersUi();
 
             // Complete circle visual
             var completed = ViewModel.IsSelectedTaskCompleted;
@@ -3725,6 +3741,18 @@ public sealed partial class MainWindow : Window
             Content = shortcuts,
         };
 
+        var soundToggle = new ToggleSwitch
+        {
+            Header = "完成待办提示音",
+            IsOn = _startupViewPrefs.CompletionSoundEnabled,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(soundToggle, "SettingsCompletionSound");
+        soundToggle.Toggled += (_, _) =>
+        {
+            _startupViewPrefs.CompletionSoundEnabled = soundToggle.IsOn;
+            _startupViewPrefsStore.Save(_startupViewPrefs);
+        };
+
         var widgetToggle = new ToggleSwitch
         {
             Header = "显示桌面悬浮挂件",
@@ -3827,6 +3855,7 @@ public sealed partial class MainWindow : Window
         panel.Children.Add(serviceHint);
         panel.Children.Add(startupToggle);
         panel.Children.Add(widgetToggle);
+        panel.Children.Add(soundToggle);
         panel.Children.Add(startupViewCombo);
         panel.Children.Add(startupViewHint);
         panel.Children.Add(myDayModeCombo);
@@ -4584,243 +4613,270 @@ public sealed partial class MainWindow : Window
 
     private void RebuildPersonalListsSidebar(bool isDark)
     {
-        var buckets = ViewModel.ListGroupBuckets;
-        var sigBuilder = new System.Text.StringBuilder();
-        sigBuilder.Append(buckets.Count > 1 ? '1' : '0').Append('\n');
-        for (var i = 0; i < buckets.Count; i++)
+        var rows = ViewModel.Sidebar.Rows;
+        var signature = new System.Text.StringBuilder().Append(ViewModel.SidebarGeneration).Append('\n');
+        foreach (var row in rows)
         {
-            var b = buckets[i];
-            var hasCollapsedCount = b.IsCollapsed && b.OpenTaskCount > 0;
-            sigBuilder.Append("G|").Append(b.GroupId).Append('|').Append(b.Name).Append('|')
-                .Append(b.IsCollapsed ? '1' : '0').Append('|').Append(hasCollapsedCount ? '1' : '0').Append('\n');
-            if (!b.IsCollapsed)
-            {
-                foreach (var l in b.Lists)
-                    sigBuilder.Append("L|").Append(l.Id).Append('|').Append(l.Title).Append('\n');
-            }
+            signature.Append(row.Item.Key).Append('|').Append(row.ParentId).Append('|');
+            if (row.Group is { } group)
+                signature.Append(group.Name).Append('|').Append(group.IsCollapsed).Append('|')
+                    .Append(group.IsCollapsed && group.OpenTaskCount > 0);
+            else
+                signature.Append(row.List!.Title);
+            signature.Append('\n');
         }
-        foreach (var l in ViewModel.UngroupedLists)
-            sigBuilder.Append("U|").Append(l.Id).Append('|').Append(l.Title).Append('\n');
-        var nextSignature = sigBuilder.ToString();
-
+        var nextSignature = signature.ToString();
         if (_lastSidebarDarkTheme == isDark && string.Equals(_personalListsStructureSignature, nextSignature, StringComparison.Ordinal))
         {
-            for (var i = 0; i < buckets.Count; i++)
+            foreach (var row in rows)
             {
-                var b = buckets[i];
-                if (b.IsCollapsed && b.OpenTaskCount > 0)
-                {
-                    if (_groupCollapsedCountBlocks.TryGetValue(b.GroupId, out var groupBadge))
-                        groupBadge.Text = b.OpenTaskCount.ToString();
-                }
-                else if (!b.IsCollapsed)
-                {
-                    foreach (var l in b.Lists)
-                        UpdatePersonalListCountBlock(l);
-                }
+                if (row.List is { } list)
+                    UpdatePersonalListCountBlock(list);
+                else if (row.Group is { IsCollapsed: true } group && _groupCollapsedCountBlocks.TryGetValue(group.GroupId, out var badge))
+                    badge.Text = group.OpenTaskCount.ToString();
             }
-            foreach (var l in ViewModel.UngroupedLists)
-                UpdatePersonalListCountBlock(l);
             return;
         }
 
         _personalListsStructureSignature = nextSignature;
+        EndSidebarDrag();
+        _sidebarMarkers.Clear();
         PersonalListsContainer.Children.Clear();
         _personalListVisuals.Clear();
         _personalListCountBlocks.Clear();
         _groupCollapsedCountBlocks.Clear();
         var dropBrush = Application.Current.Resources["AccentFillColorDefaultBrush"] as Brush
             ?? TodoViewTheme.TodayBrush(isDark);
-
-        for (var i = 0; i < buckets.Count; i++)
+        foreach (var row in rows)
         {
-            var bucket = buckets[i];
-            var groupId = bucket.GroupId;
-            var groupPanel = new StackPanel { Spacing = 2 };
-            var groupBorder = new Border
-            {
-                CornerRadius = new CornerRadius(6),
-                BorderBrush = dropBrush,
-                BorderThickness = new Thickness(0),
-                AllowDrop = true,
-                Child = groupPanel,
-            };
+            UIElement content = row.Group is { } group
+                ? CreateSidebarGroupHeader(group, isDark)
+                : CreateSidebarCustomListRow(row.List!, row.ParentId is not null, isDark);
+            PersonalListsContainer.Children.Add(WrapSidebarRow(row, content, dropBrush));
+        }
+    }
 
-            var headerGrid = new Grid
+    private void BindSidebarDragSource(Button button, SidebarItem item)
+    {
+        var generation = ViewModel.SidebarGeneration;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(button, $"Sidebar.{item.Key}");
+        button.CanDrag = true;
+        button.DragStarting += (_, args) =>
+        {
+            if (generation != ViewModel.SidebarGeneration)
             {
-                ColumnDefinitions =
-                {
-                    new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
-                    new ColumnDefinition { Width = GridLength.Auto },
-                },
-                ColumnSpacing = 2,
-                CanDrag = buckets.Count > 1,
-            };
-            headerGrid.DragStarting += (_, args) =>
+                args.Cancel = true;
+                return;
+            }
+            _draggingTaskId = null;
+            _sidebarDrag = (item, generation);
+            args.Data.RequestedOperation = DataPackageOperation.Move;
+            args.Data.SetData("YunTodo.SidebarItem", item.Key);
+        };
+        button.DropCompleted += (_, _) => EndSidebarDrag();
+    }
+
+    private void EndSidebarDrag()
+    {
+        _sidebarDrag = null;
+        ClearSidebarMarker();
+    }
+
+    private void ClearSidebarMarker()
+    {
+        if (_activeSidebarMarker is { } marker)
+            marker.BorderThickness = new Thickness(0);
+        _activeSidebarMarker = null;
+    }
+
+    private void ScrollSidebarAtEdge(double y)
+    {
+        if (SidebarScroll.ScrollableHeight <= 0) return;
+        const double edge = 32;
+        var distance = y < edge ? y - edge : Math.Max(0, y - SidebarScroll.ActualHeight + edge);
+        var now = Environment.TickCount64;
+        if (distance == 0 || now - _lastSidebarScrollMs < 16) return;
+        _lastSidebarScrollMs = now;
+        var offset = Math.Clamp(SidebarScroll.VerticalOffset + distance * 0.3, 0, SidebarScroll.ScrollableHeight);
+        SidebarScroll.ChangeView(null, offset, null, disableAnimation: true);
+    }
+
+    private void ShowSidebarMarker(SidebarItem item, SidebarEdge edge, bool indented)
+    {
+        if (!_sidebarMarkers.TryGetValue(item, out var marker)) return;
+        if (_activeSidebarMarker != marker) ClearSidebarMarker();
+        _activeSidebarMarker = marker;
+        marker.Margin = new Thickness(indented ? 16 : 0, 0, 0, 0);
+        marker.CornerRadius = new CornerRadius(edge == SidebarEdge.Inside ? 6 : 0);
+        marker.BorderThickness = edge switch
+        {
+            SidebarEdge.Before => new Thickness(0, 2, 0, 0),
+            SidebarEdge.After => new Thickness(0, 0, 0, 2),
+            _ => new Thickness(1),
+        };
+    }
+
+    private Grid WrapSidebarRow(SidebarRow row, UIElement content, Brush dropBrush)
+    {
+        // Include the gap in the target. The overlay never changes the measured height of the row.
+        var wrapper = new Grid { Background = TodoViewTheme.TransparentBrush, AllowDrop = true };
+        var marker = new Border { BorderBrush = dropBrush, IsHitTestVisible = false };
+        _sidebarMarkers[row.Item] = marker;
+        wrapper.Children.Add(new Border { Padding = new Thickness(0, 1, 0, 1), Child = content });
+        wrapper.Children.Add(marker);
+
+        SidebarDrop? Resolve(DragEventArgs args) =>
+            _sidebarDrag is { } drag && drag.Generation == ViewModel.SidebarGeneration
+                ? ViewModel.Sidebar.Drop(drag.Item, row.Item, args.GetPosition(wrapper).Y / Math.Max(1, wrapper.ActualHeight))
+                : null;
+        wrapper.DragOver += (_, args) =>
+        {
+            if (_draggingTaskId is string taskId && row.List is { } list)
             {
+                args.Handled = true;
+                var task = ViewModel.GetAllTasksSnapshot().FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
+                if (task is null || string.Equals(task.ListId, list.Id, StringComparison.OrdinalIgnoreCase)) return;
+                args.AcceptedOperation = DataPackageOperation.Move;
+                args.DragUIOverride.Caption = $"移动到「{list.Title}」";
+                ShowSidebarMarker(row.Item, SidebarEdge.Inside, row.ParentId is not null);
+                return;
+            }
+            if (_sidebarDrag is null) return;
+            args.Handled = true;
+            ScrollSidebarAtEdge(args.GetPosition(SidebarScroll).Y);
+            if (Resolve(args) is not { } drop)
+            {
+                args.AcceptedOperation = DataPackageOperation.None;
+                ClearSidebarMarker();
+                return;
+            }
+            args.AcceptedOperation = DataPackageOperation.Move;
+            args.DragUIOverride.Caption = drop.Edge == SidebarEdge.Inside
+                ? $"移入「{row.Group!.Name}」"
+                : drop.Target.GroupId is null ? "在分组外插入" : "在分组内插入";
+            ShowSidebarMarker(drop.Marker, drop.Edge, drop.Edge != SidebarEdge.Inside && drop.Target.GroupId is not null);
+        };
+        wrapper.DragLeave += (_, _) => ClearSidebarMarker();
+        wrapper.Drop += async (_, args) =>
+        {
+            ClearSidebarMarker();
+            if (_draggingTaskId is string taskId && row.List is { } list)
+            {
+                args.Handled = true;
                 _draggingTaskId = null;
-                _draggingListId = null;
-                _draggingGroupId = bucket.GroupId;
-                args.Data.RequestedOperation = DataPackageOperation.Move;
-                args.Data.SetText($"group:{bucket.GroupId}");
-            };
-            headerGrid.DropCompleted += (_, _) =>
-            {
-                _draggingGroupId = null;
-                _draggingListId = null;
-            };
+                await MovePersonalTaskToListWithUndoAsync(taskId, list.Id);
+                return;
+            }
+            if (_sidebarDrag is not { } drag) return;
+            args.Handled = true;
+            var drop = Resolve(args);
+            EndSidebarDrag();
+            if (drop is not null)
+                await ViewModel.MoveSidebarItemAsync(drag.Item, drop.Target, drag.Generation);
+        };
+        return wrapper;
+    }
 
-            var toggleBtn = new Button
+    private Grid CreateSidebarGroupHeader(TodoListGroupBucket bucket, bool isDark)
+    {
+        var groupId = bucket.GroupId;
+        var headerGrid = new Grid
+        {
+            ColumnDefinitions =
             {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                Background = TodoViewTheme.TransparentBrush,
-                BorderThickness = new Thickness(0),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(6, 5, 6, 5),
-            };
-            var toggleContent = new Grid
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = GridLength.Auto },
+            },
+            ColumnSpacing = 2,
+        };
+
+        var toggleBtn = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Background = TodoViewTheme.TransparentBrush,
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(6, 5, 6, 5),
+        };
+        var toggleContent = new Grid
+        {
+            ColumnDefinitions =
             {
-                ColumnDefinitions =
-                {
-                    new ColumnDefinition { Width = GridLength.Auto },
-                    new ColumnDefinition { Width = GridLength.Auto },
-                    new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
-                    new ColumnDefinition { Width = GridLength.Auto },
-                },
-                ColumnSpacing = 6,
-            };
-            var chevron = new FontIcon
+                new ColumnDefinition { Width = GridLength.Auto },
+                new ColumnDefinition { Width = GridLength.Auto },
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = GridLength.Auto },
+            },
+            ColumnSpacing = 6,
+        };
+        var chevron = new FontIcon
+        {
+            Glyph = bucket.IsCollapsed ? "\uE76C" : "\uE70D",
+            FontSize = 10,
+            Foreground = TodoViewTheme.MutedBrush(isDark),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var folderIcon = new FontIcon
+        {
+            Glyph = "\uE8B7",
+            FontSize = 13,
+            Foreground = TodoViewTheme.FolderIconBrush(isDark),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var groupTitle = new TextBlock
+        {
+            Text = bucket.Name,
+            FontWeight = FontWeights.Medium,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(chevron, 0);
+        Grid.SetColumn(folderIcon, 1);
+        Grid.SetColumn(groupTitle, 2);
+        toggleContent.Children.Add(chevron);
+        toggleContent.Children.Add(folderIcon);
+        toggleContent.Children.Add(groupTitle);
+
+        if (bucket.IsCollapsed && bucket.OpenTaskCount > 0)
+        {
+            var countBadge = new TextBlock
             {
-                Glyph = bucket.IsCollapsed ? "\uE76C" : "\uE70D",
-                FontSize = 10,
+                Text = bucket.OpenTaskCount.ToString(),
+                Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
                 Foreground = TodoViewTheme.MutedBrush(isDark),
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            var folderIcon = new FontIcon
-            {
-                Glyph = "\uE8B7",
-                FontSize = 13,
-                Foreground = TodoViewTheme.FolderIconBrush(isDark),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            var groupTitle = new TextBlock
-            {
-                Text = bucket.Name,
-                FontWeight = FontWeights.Medium,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            Grid.SetColumn(chevron, 0);
-            Grid.SetColumn(folderIcon, 1);
-            Grid.SetColumn(groupTitle, 2);
-            toggleContent.Children.Add(chevron);
-            toggleContent.Children.Add(folderIcon);
-            toggleContent.Children.Add(groupTitle);
-
-            if (bucket.IsCollapsed && bucket.OpenTaskCount > 0)
-            {
-                var countBadge = new TextBlock
-                {
-                    Text = bucket.OpenTaskCount.ToString(),
-                    Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
-                    Foreground = TodoViewTheme.MutedBrush(isDark),
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-                Grid.SetColumn(countBadge, 3);
-                toggleContent.Children.Add(countBadge);
-                _groupCollapsedCountBlocks[groupId] = countBadge;
-            }
-
-            toggleBtn.Content = toggleContent;
-            toggleBtn.Click += async (_, _) => await ViewModel.ToggleListGroupCollapsedAsync(groupId);
-
-            headerGrid.RightTapped += (_, args) =>
-            {
-                args.Handled = true;
-                ShowGroupContextMenu(headerGrid, groupId, args.GetPosition(headerGrid));
-            };
-
-            var moreBtn = new Button
-            {
-                Style = Application.Current.Resources["SubtleIconButtonStyle"] as Style,
-                Width = 26,
-                Height = 26,
-                Content = new FontIcon { Glyph = "\uE712", FontSize = 11 },
-            };
-            moreBtn.Click += (_, _) => ShowGroupContextMenu(moreBtn, groupId, position: null);
-            ToolTipService.SetToolTip(moreBtn, "分组操作");
-
-            Grid.SetColumn(toggleBtn, 0);
-            Grid.SetColumn(moreBtn, 1);
-            headerGrid.Children.Add(toggleBtn);
-            headerGrid.Children.Add(moreBtn);
-            groupPanel.Children.Add(headerGrid);
-
-            if (!bucket.IsCollapsed)
-            {
-                foreach (var list in bucket.Lists)
-                    groupPanel.Children.Add(CreateSidebarCustomListRow(list, indented: true, dropBrush: dropBrush, isDark: isDark));
-            }
-
-            groupBorder.DragOver += (_, args) =>
-            {
-                if (_draggingGroupId is string draggedGid
-                    && !string.Equals(draggedGid, bucket.GroupId, StringComparison.OrdinalIgnoreCase))
-                {
-                    args.AcceptedOperation = DataPackageOperation.Move;
-                    args.DragUIOverride.Caption = "移动到此处";
-                    var insertAfter = args.GetPosition(groupBorder).Y >= groupBorder.ActualHeight / 2;
-                    groupBorder.BorderThickness = insertAfter
-                        ? new Thickness(0, 0, 0, 2)
-                        : new Thickness(0, 2, 0, 0);
-                }
-                else if (_draggingListId is not null)
-                {
-                    args.AcceptedOperation = DataPackageOperation.Move;
-                    args.DragUIOverride.Caption = $"移入「{bucket.Name}」";
-                    groupBorder.BorderThickness = new Thickness(1);
-                }
-            };
-            groupBorder.DragLeave += (_, _) =>
-            {
-                groupBorder.BorderThickness = new Thickness(0);
-            };
-            groupBorder.Drop += async (_, args) =>
-            {
-                groupBorder.BorderThickness = new Thickness(0);
-                if (_draggingGroupId is string draggedGid
-                    && !string.Equals(draggedGid, bucket.GroupId, StringComparison.OrdinalIgnoreCase))
-                {
-                    var insertAfter = args.GetPosition(groupBorder).Y >= groupBorder.ActualHeight / 2;
-                    _draggingGroupId = null;
-                    _draggingListId = null;
-
-                    var currentIds = ViewModel.ListGroupBuckets.Select(b => b.GroupId).ToList();
-                    var remaining = currentIds
-                        .Where(id => !string.Equals(id, draggedGid, StringComparison.OrdinalIgnoreCase))
-                        .ToList();
-                    var targetIdx = remaining.FindIndex(id => string.Equals(id, bucket.GroupId, StringComparison.OrdinalIgnoreCase));
-                    if (targetIdx >= 0)
-                    {
-                        var insertAt = insertAfter ? targetIdx + 1 : targetIdx;
-                        remaining.Insert(insertAt, draggedGid);
-                        await ViewModel.ReorderListGroupsAsync(remaining);
-                    }
-                }
-                else if (_draggingListId is string draggedLid)
-                {
-                    _draggingGroupId = null;
-                    _draggingListId = null;
-                    await ViewModel.SetListGroupAsync(draggedLid, bucket.GroupId, bucket.Name);
-                }
-            };
-
-            PersonalListsContainer.Children.Add(groupBorder);
+            Grid.SetColumn(countBadge, 3);
+            toggleContent.Children.Add(countBadge);
+            _groupCollapsedCountBlocks[groupId] = countBadge;
         }
 
-        foreach (var list in ViewModel.UngroupedLists)
-            PersonalListsContainer.Children.Add(CreateSidebarCustomListRow(list, indented: false, dropBrush: dropBrush, isDark: isDark));
+        toggleBtn.Content = toggleContent;
+        BindSidebarDragSource(toggleBtn, SidebarItem.Group(groupId));
+        toggleBtn.Click += async (_, _) => await ViewModel.ToggleListGroupCollapsedAsync(groupId);
+
+        headerGrid.RightTapped += (_, args) =>
+        {
+            args.Handled = true;
+            ShowGroupContextMenu(headerGrid, groupId, args.GetPosition(headerGrid));
+        };
+
+        var moreBtn = new Button
+        {
+            Style = Application.Current.Resources["SubtleIconButtonStyle"] as Style,
+            Width = 26,
+            Height = 26,
+            Content = new FontIcon { Glyph = "\uE712", FontSize = 11 },
+        };
+        moreBtn.Click += (_, _) => ShowGroupContextMenu(moreBtn, groupId, position: null);
+        ToolTipService.SetToolTip(moreBtn, "分组操作");
+
+        Grid.SetColumn(toggleBtn, 0);
+        Grid.SetColumn(moreBtn, 1);
+        headerGrid.Children.Add(toggleBtn);
+        headerGrid.Children.Add(moreBtn);
+        return headerGrid;
     }
 
     private void UpdatePersonalListCountBlock(TodoListItem list)
@@ -4835,22 +4891,10 @@ public sealed partial class MainWindow : Window
 
     private void ShowGroupContextMenu(FrameworkElement anchor, string groupId, Windows.Foundation.Point? position)
     {
-        var buckets = ViewModel.ListGroupBuckets;
-        var index = -1;
-        TodoListGroupBucket? bucket = null;
-        for (var i = 0; i < buckets.Count; i++)
-        {
-            if (string.Equals(buckets[i].GroupId, groupId, StringComparison.OrdinalIgnoreCase))
-            {
-                index = i;
-                bucket = buckets[i];
-                break;
-            }
-        }
-        if (bucket is null)
-            return;
-
-        var flyout = CreateGroupMenuFlyout(bucket, index, buckets.Count);
+        var bucket = ViewModel.Sidebar.Groups.FirstOrDefault(b =>
+            string.Equals(b.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+        if (bucket is null) return;
+        var flyout = CreateGroupMenuFlyout(bucket);
         if (position.HasValue)
             flyout.ShowAt(anchor, position.Value);
         else
@@ -4866,23 +4910,40 @@ public sealed partial class MainWindow : Window
             flyout.ShowAt(anchor);
     }
 
-    private MenuFlyout CreateGroupMenuFlyout(TodoListGroupBucket bucket, int index, int total)
+    private void AddSidebarMoveActions(MenuFlyout flyout, SidebarItem item)
+    {
+        var sidebar = ViewModel.Sidebar;
+        var generation = ViewModel.SidebarGeneration;
+        MenuFlyoutItem MoveAction(string title, SidebarTarget target)
+        {
+            var action = new MenuFlyoutItem { Text = title };
+            action.Click += async (_, _) => await ViewModel.MoveSidebarItemAsync(item, target, generation);
+            return action;
+        }
+
+        var kind = item.IsGroup ? "分组" : "清单";
+        if (sidebar.Step(item, -1) is { } up)
+            flyout.Items.Add(MoveAction($"上移{kind}", up));
+        if (sidebar.Step(item, 1) is { } down)
+            flyout.Items.Add(MoveAction($"下移{kind}", down));
+        if (!item.IsGroup && sidebar.Groups.Count > 0)
+        {
+            if (sidebar.Rows.FirstOrDefault(row => row.Item == item)?.ParentId is { } parent
+                && sidebar.AfterGroup(parent) is { } outside)
+                flyout.Items.Add(MoveAction("移出分组", outside));
+            var before = new MenuFlyoutSubItem { Text = "移到分组上方" };
+            foreach (var group in sidebar.Groups)
+                before.Items.Add(MoveAction(group.Name, new SidebarTarget(null, SidebarItem.Group(group.GroupId))));
+            flyout.Items.Add(before);
+        }
+        if (flyout.Items.Count > 0)
+            flyout.Items.Add(new MenuFlyoutSeparator());
+    }
+
+    private MenuFlyout CreateGroupMenuFlyout(TodoListGroupBucket bucket)
     {
         var flyout = new MenuFlyout();
-        if (index > 0)
-        {
-            var moveUpItem = new MenuFlyoutItem { Text = "上移分组", Icon = new FontIcon { Glyph = "\uE74A" } };
-            moveUpItem.Click += async (_, _) => await ViewModel.MoveListGroupAsync(bucket.GroupId, -1);
-            flyout.Items.Add(moveUpItem);
-        }
-        if (index < total - 1)
-        {
-            var moveDownItem = new MenuFlyoutItem { Text = "下移分组", Icon = new FontIcon { Glyph = "\uE74B" } };
-            moveDownItem.Click += async (_, _) => await ViewModel.MoveListGroupAsync(bucket.GroupId, 1);
-            flyout.Items.Add(moveDownItem);
-        }
-        if (total > 1)
-            flyout.Items.Add(new MenuFlyoutSeparator());
+        AddSidebarMoveActions(flyout, SidebarItem.Group(bucket.GroupId));
 
         var renameItem = new MenuFlyoutItem { Text = "重命名分组", Icon = new FontIcon { Glyph = "\uE70F" } };
         renameItem.Click += async (_, _) => await OnRenameGroupAsync(bucket);
@@ -4898,6 +4959,8 @@ public sealed partial class MainWindow : Window
     private MenuFlyout CreateListMenuFlyout(string listId)
     {
         var flyout = new MenuFlyout();
+
+        AddSidebarMoveActions(flyout, SidebarItem.List(listId));
 
         var addExistingItem = new MenuFlyoutItem { Text = "添加已有待办…", Tag = listId, Icon = new FontIcon { Glyph = "\uE710" } };
         addExistingItem.Click += async (_, _) => await ShowAddExistingTasksDialogAsync(listId);
@@ -4920,7 +4983,7 @@ public sealed partial class MainWindow : Window
         return flyout;
     }
 
-    private UIElement CreateSidebarCustomListRow(TodoListItem list, bool indented, Brush dropBrush, bool isDark)
+    private UIElement CreateSidebarCustomListRow(TodoListItem list, bool indented, bool isDark)
     {
         var isSelected = !_isSharedMode
             && ViewModel.CurrentFilter == TodoSmartFilter.CustomList
@@ -4937,71 +5000,13 @@ public sealed partial class MainWindow : Window
         {
             CornerRadius = new CornerRadius(6),
             Background = rowBackground,
-            BorderBrush = dropBrush,
             BorderThickness = new Thickness(0),
             Margin = indented ? new Thickness(16, 0, 0, 0) : new Thickness(0),
-            CanDrag = true,
-            AllowDrop = true,
         };
         container.RightTapped += (_, args) =>
         {
             args.Handled = true;
             ShowListContextMenu(container, listId, args.GetPosition(container));
-        };
-        container.DragStarting += (_, args) =>
-        {
-            _draggingTaskId = null;
-            _draggingGroupId = null;
-            _draggingListId = list.Id;
-            args.Data.RequestedOperation = DataPackageOperation.Move;
-            args.Data.SetText($"list:{list.Id}");
-        };
-        container.DropCompleted += (_, _) =>
-        {
-            _draggingGroupId = null;
-            _draggingListId = null;
-        };
-        container.DragOver += (_, args) =>
-        {
-            if (_draggingTaskId is string draggedTid)
-            {
-                var draggedTask = ViewModel.GetAllTasksSnapshot().FirstOrDefault(t => string.Equals(t.Id, draggedTid, StringComparison.OrdinalIgnoreCase));
-                if (draggedTask is not null && !string.Equals(draggedTask.ListId, listId, StringComparison.OrdinalIgnoreCase))
-                {
-                    args.AcceptedOperation = DataPackageOperation.Move;
-                    args.DragUIOverride.Caption = $"移动到「{list.Title}」";
-                    container.BorderThickness = new Thickness(1);
-                }
-                args.Handled = true;
-                return;
-            }
-            if (!indented && _draggingListId is not null)
-            {
-                args.AcceptedOperation = DataPackageOperation.Move;
-                args.DragUIOverride.Caption = "移出分组";
-                container.BorderThickness = new Thickness(1);
-            }
-        };
-        container.DragLeave += (_, _) =>
-        {
-            container.BorderThickness = new Thickness(0);
-        };
-        container.Drop += async (_, args) =>
-        {
-            container.BorderThickness = new Thickness(0);
-            if (_draggingTaskId is string draggedTid)
-            {
-                args.Handled = true;
-                _draggingTaskId = null;
-                await MovePersonalTaskToListWithUndoAsync(draggedTid, listId);
-                return;
-            }
-            if (!indented && _draggingListId is string draggedLid)
-            {
-                _draggingGroupId = null;
-                _draggingListId = null;
-                await ViewModel.SetListGroupAsync(draggedLid, null, null);
-            }
         };
 
         var grid = new Grid
@@ -5077,6 +5082,7 @@ public sealed partial class MainWindow : Window
         labelGrid.Children.Add(countBlock);
 
         selectBtn.Content = labelGrid;
+        BindSidebarDragSource(selectBtn, SidebarItem.List(listId));
         selectBtn.Click += (_, _) => SelectCustomListFromSidebar(listId);
 
         var moreBtn = new Button
@@ -5430,18 +5436,6 @@ public sealed partial class MainWindow : Window
         await ViewModel.QuickAddTaskAsync(title);
     }
 
-    private static void PlayTaskInteractionSound(bool isCompleting)
-    {
-        try
-        {
-            ElementSoundPlayer.Play(isCompleting ? ElementSoundKind.Invoke : ElementSoundKind.MovePrevious);
-        }
-        catch
-        {
-            // Ignore audio playback issues in headless or unsupported audio configurations.
-        }
-    }
-
     private async void OnTaskRowToggleCompletedClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string taskId })
@@ -5450,7 +5444,7 @@ public sealed partial class MainWindow : Window
         if (_isSharedMode)
             await ToggleSharedTaskCompletedAsync(taskId);
         else
-            await TogglePersonalTaskCompletedAsync(taskId);
+            await ViewModel.ToggleTaskCompletedAsync(taskId);
     }
 
     private async void OnTaskRowToggleImportantClick(object sender, RoutedEventArgs e)
@@ -5487,15 +5481,6 @@ public sealed partial class MainWindow : Window
             ShowSharedTaskContextMenu(element, sharedDirect, e.GetPosition(element));
             e.Handled = true;
         }
-    }
-
-    private async Task TogglePersonalTaskCompletedAsync(string taskId)
-    {
-        var existing = ViewModel.ActiveTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase))
-            ?? ViewModel.CompletedTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
-        var isCompleting = existing is null || !existing.IsCompleted;
-        await ViewModel.ToggleTaskCompletedAsync(taskId);
-        PlayTaskInteractionSound(isCompleting);
     }
 
     private void OnTaskSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -5561,7 +5546,7 @@ public sealed partial class MainWindow : Window
     private async void OnInspectorToggleCompleteClick(object sender, RoutedEventArgs e)
     {
         if (ViewModel.SelectedTask is { } task)
-            await TogglePersonalTaskCompletedAsync(task.Id);
+            await ViewModel.ToggleTaskCompletedAsync(task.Id);
     }
 
     private async void OnInspectorToggleMyDayClick(object sender, RoutedEventArgs e) =>
@@ -5606,7 +5591,10 @@ public sealed partial class MainWindow : Window
             return;
 
         ViewModel.DraftReminderEnabled = InspectorReminderToggle.IsOn;
+        if (!InspectorReminderToggle.IsOn)
+            ViewModel.DraftAdditionalReminders.Clear();
         InspectorReminderPickers.Visibility = InspectorReminderToggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
+        RebuildInspectorAdditionalRemindersUi();
         await SaveInspectorDraftFieldsAsync();
     }
 
@@ -5634,6 +5622,7 @@ public sealed partial class MainWindow : Window
         ViewModel.DraftReminderEnabled = true;
         ViewModel.DraftReminderDate = new DateTimeOffset(target.Date);
         ViewModel.DraftReminderTime = target.TimeOfDay;
+        RebuildInspectorAdditionalRemindersUi();
         await SaveInspectorDraftFieldsAsync();
     }
 
@@ -5642,7 +5631,95 @@ public sealed partial class MainWindow : Window
         ViewModel.DraftReminderEnabled = true;
         ViewModel.DraftReminderDate = new DateTimeOffset(DateTime.Today.AddDays(1));
         ViewModel.DraftReminderTime = new TimeSpan(9, 0, 0);
+        RebuildInspectorAdditionalRemindersUi();
         await SaveInspectorDraftFieldsAsync();
+    }
+
+    private void RebuildInspectorAdditionalRemindersUi()
+    {
+        InspectorAdditionalRemindersPanel.Children.Clear();
+        foreach (var entry in ViewModel.DraftAdditionalReminders)
+        {
+            var labelText = TodoReminderSelection.TryParseReminderUtc(entry.AsDateTime(), out var fireUtc)
+                ? fireUtc.ToLocalTime().ToString("yyyy/M/d HH:mm")
+                : entry.DateTime;
+            var row = new Grid { ColumnSpacing = 6 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var textBlock = new TextBlock
+            {
+                Text = labelText,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(textBlock, 0);
+            row.Children.Add(textBlock);
+            var remId = entry.Id;
+            var removeBtn = new Button
+            {
+                Content = "删除",
+                Padding = new Thickness(8, 2, 8, 2),
+                CornerRadius = new CornerRadius(8),
+            };
+            removeBtn.Click += async (_, _) =>
+            {
+                if (ViewModel.RemoveDraftAdditionalReminder(remId))
+                {
+                    RebuildInspectorAdditionalRemindersUi();
+                    await SaveInspectorDraftFieldsAsync();
+                }
+            };
+            Grid.SetColumn(removeBtn, 1);
+            row.Children.Add(removeBtn);
+            InspectorAdditionalRemindersPanel.Children.Add(row);
+        }
+        var total = (ViewModel.DraftReminderEnabled ? 1 : 0) + ViewModel.DraftAdditionalReminders.Count;
+        InspectorAddReminderButton.IsEnabled = total < TodoReminderEntry.MaxPerTask;
+        InspectorAddReminderButton.Content = total < TodoReminderEntry.MaxPerTask
+            ? $"添加附加提醒（{total}/{TodoReminderEntry.MaxPerTask}）"
+            : $"最多 {TodoReminderEntry.MaxPerTask} 个提醒";
+    }
+
+    private async void OnAddAdditionalReminderClick(object sender, RoutedEventArgs e)
+    {
+        var total = (ViewModel.DraftReminderEnabled ? 1 : 0) + ViewModel.DraftAdditionalReminders.Count;
+        if (total >= TodoReminderEntry.MaxPerTask)
+            return;
+
+        var defaultTarget = DateTime.Now.AddHours(2);
+        var datePicker = new CalendarDatePicker
+        {
+            Header = "提醒日期",
+            Date = new DateTimeOffset(defaultTarget.Date),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        var timePicker = new TimePicker
+        {
+            Header = "提醒时间",
+            Time = defaultTarget.TimeOfDay,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(datePicker);
+        panel.Children.Add(timePicker);
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "添加提醒",
+            Content = panel,
+            PrimaryButtonText = "添加",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+        };
+        var result = await dialog.ShowAsync();
+        if (result != ContentDialogResult.Primary || !datePicker.Date.HasValue)
+            return;
+
+        var localDt = DateTime.SpecifyKind(datePicker.Date.Value.Date.Add(timePicker.Time), DateTimeKind.Local);
+        if (ViewModel.AddDraftAdditionalReminder(new DateTimeOffset(localDt)))
+        {
+            RebuildInspectorAdditionalRemindersUi();
+            await SaveInspectorDraftFieldsAsync();
+        }
     }
 
     private async void OnInspectorRecurrenceChanged(object sender, SelectionChangedEventArgs e)
@@ -6821,6 +6898,7 @@ public sealed partial class MainWindow : Window
 
             var query = SidebarSearchBox.Text?.Trim() ?? "";
             var tagQuery = TodoTagHelper.NormalizeSingle(query, maxLength: null);
+            var active = new List<SharedTaskRecord>();
 
             foreach (var task in _activeSharedSnapshot.Tasks)
             {
@@ -6841,8 +6919,9 @@ public sealed partial class MainWindow : Window
                 if (task.IsCompleted)
                     _sharedCompletedTasks.Add(task);
                 else
-                    _sharedActiveTasks.Add(task);
+                    active.Add(task);
             }
+            _sharedActiveTasks.AddRange(ViewModel.GetSortOptions(_activeSharedSnapshot.List.Id).SortShared(active));
 
             if (_selectedSharedTask is not null)
             {
@@ -7462,7 +7541,6 @@ public sealed partial class MainWindow : Window
             var isCompleting = !val.IsCompleted;
             var next = val with { Status = isCompleting ? TodoStatus.Completed : TodoStatus.NotStarted };
             await ExecuteSharedMutationAsync(existing.Id, existing.Version, next, subject);
-            PlayTaskInteractionSound(isCompleting);
         }
     }
 
@@ -8185,6 +8263,10 @@ public sealed partial class MainWindow : Window
 
         var seq = _sharedCacheOrder.NextSequence();
         var originStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
+        var completing = value?.IsCompleted == true
+            && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
+            && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId
+            && _activeSharedSnapshot.Tasks.Any(t => t.Id == taskId && t.Version == expectedVersion && t.Value?.IsCompleted == false);
         try
         {
             var outcome = await _app.SharedApiClient.MutateTaskAsync(
@@ -8197,6 +8279,33 @@ public sealed partial class MainWindow : Window
                 subject);
             if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
                 await LoadSharedSnapshotAsync(listId, forceRefresh: true);
+            if (completing && outcome.Task is { IsCompleted: true, DeletedAt: null }
+                && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
+                && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId)
+            {
+                var isSuperseded = false;
+                var snapshotRevision = ParseSharedRevision(_activeSharedSnapshot.List.ListRevision);
+                var outcomeRevision = ParseSharedRevision(outcome.ListRevision);
+                var current = _activeSharedSnapshot.Tasks.FirstOrDefault(t => t.Id == taskId);
+                if (snapshotRevision.HasValue && outcomeRevision.HasValue)
+                {
+                    if (snapshotRevision.Value >= outcomeRevision.Value)
+                    {
+                        isSuperseded = current is null
+                            || current.DeletedAt is not null
+                            || current.Version > outcome.Task.Version
+                            || !current.IsCompleted;
+                    }
+                }
+                else if (current is not null)
+                {
+                    isSuperseded = current.DeletedAt is not null
+                        || current.Version > outcome.Task.Version
+                        || !current.IsCompleted;
+                }
+                if (!isSuperseded)
+                    CompletionSound.Play();
+            }
             return new SharedMutationResult(true, outcome.Task?.Version, false);
         }
         catch (SharedApiException ex) when (ex.Code == "not_a_member")
@@ -8221,7 +8330,9 @@ public sealed partial class MainWindow : Window
     }
 
     private TodoTaskViewMode GetCurrentSharedViewMode(string listId) =>
-        _sharedViewModeByListId.TryGetValue(listId, out var mode) ? mode : TodoTaskViewMode.Flat;
+        _sharedViewModeByListId.TryGetValue(ViewModel.ViewPreferenceKey($"shared:{listId}"), out var mode)
+            ? mode
+            : _sharedViewModeByListId.GetValueOrDefault(listId, TodoTaskViewMode.Flat);
 
     private void LoadPersistedViewModes()
     {
@@ -8235,6 +8346,7 @@ public sealed partial class MainWindow : Window
                 return;
 
             ViewModel.LoadViewModes(persisted.Personal);
+            ViewModel.LoadSortOptions(persisted.Sort);
             _sharedViewModeByListId.Clear();
             foreach (var (listId, modeRaw) in persisted.Shared)
             {
@@ -8259,6 +8371,7 @@ public sealed partial class MainWindow : Window
             var payload = new PersistedViewModes
             {
                 Personal = new Dictionary<string, string>(ViewModel.ExportViewModes(), StringComparer.Ordinal),
+                Sort = new Dictionary<string, TodoTaskSortOptions>(ViewModel.ExportSortOptions(), StringComparer.OrdinalIgnoreCase),
                 Shared = _sharedViewModeByListId.ToDictionary(
                     kvp => kvp.Key,
                     kvp => kvp.Value == TodoTaskViewMode.ByTag ? "byTag" : "flat",
@@ -8304,7 +8417,7 @@ public sealed partial class MainWindow : Window
         TodoSortMode.Manual => "手动排序",
         TodoSortMode.DueDate => "按截止日期",
         TodoSortMode.Importance => "按重要性",
-        TodoSortMode.Updated => "按最近更新",
+        TodoSortMode.Updated => "最近更新",
         TodoSortMode.Created => "按创建时间",
         _ => "默认排序",
     };
@@ -8319,41 +8432,44 @@ public sealed partial class MainWindow : Window
         return parsed.Value.ToString(format, System.Globalization.CultureInfo.GetCultureInfo("zh-CN"));
     }
 
-    private void OnSelectSortModeClick(object sender, RoutedEventArgs e)
+    private void OnTaskViewOptionClick(object sender, RoutedEventArgs e)
     {
-        if (sender is MenuFlyoutItem item
-            && Enum.TryParse<TodoSortMode>(item.Tag as string, out var mode))
-        {
-            ViewModel.SortMode = mode;
-        }
-    }
+        if (sender is not ToggleMenuFlyoutItem item || item.Tag is not string tag
+            || (_isSharedMode && !HasMatchingSharedSnapshot()))
+            return;
 
-    private void OnToggleViewModeClick(object sender, RoutedEventArgs e)
-    {
-        if (_isSharedMode && _activeSharedSnapshot is not null)
+        var listId = _isSharedMode ? _activeSharedSnapshot!.List.Id : null;
+        void ApplyOption()
         {
-            var listId = _activeSharedSnapshot.List.Id;
-            var next = GetCurrentSharedViewMode(listId) == TodoTaskViewMode.ByTag
-                ? TodoTaskViewMode.Flat
-                : TodoTaskViewMode.ByTag;
-            _sharedViewModeByListId[listId] = next;
+            if (listId is not null && _sharedViewModeByListId.Remove(listId, out var legacy))
+                _sharedViewModeByListId.TryAdd(ViewModel.ViewPreferenceKey($"shared:{listId}"), legacy);
+            if (tag is "Flat" or "ByTag")
+            {
+                var group = tag == "ByTag" ? TodoTaskViewMode.ByTag : TodoTaskViewMode.Flat;
+                if (listId is null)
+                    ViewModel.SetViewMode(group);
+                else
+                    _sharedViewModeByListId[ViewModel.ViewPreferenceKey($"shared:{listId}")] = group;
+            }
+            else
+            {
+                var sort = ViewModel.GetSortOptions(listId);
+                if (tag == "IgnoreOrganizing" && sort.Mode == TodoSortMode.Updated)
+                    ViewModel.SetSortOptions(sort with { IgnoreOrganizing = !sort.IgnoreOrganizing }, listId);
+                else if (Enum.TryParse<TodoSortMode>(tag, out var mode))
+                    ViewModel.SetSortOptions(sort with { Mode = mode }, listId);
+            }
             SavePersistedViewModes();
-            FlushScopeImmediate(
-                UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList,
-                forceContentTransition: true);
+        }
+
+        if (listId is not null)
+        {
+            ApplyOption();
+            PopulateSharedTasks();
         }
         else
         {
-            RunBatchedUiAction(
-                () =>
-                {
-                    var next = ViewModel.CurrentViewMode == TodoTaskViewMode.ByTag
-                        ? TodoTaskViewMode.Flat
-                        : TodoTaskViewMode.ByTag;
-                    ViewModel.SetViewMode(next);
-                    SavePersistedViewModes();
-                },
-                UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList,
+            RunBatchedUiAction(ApplyOption, UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList,
                 forceContentTransition: true);
         }
     }
@@ -9227,8 +9343,7 @@ public sealed partial class MainWindow : Window
         {
             cardBorder.DragStarting += (_, args) =>
             {
-                _draggingGroupId = null;
-                _draggingListId = null;
+                EndSidebarDrag();
                 _draggingTaskId = personalTask.Id;
                 args.Data.RequestedOperation = DataPackageOperation.Move;
                 args.Data.SetText($"task:{personalTask.Id}");
@@ -9236,6 +9351,7 @@ public sealed partial class MainWindow : Window
             cardBorder.DropCompleted += (_, _) =>
             {
                 _draggingTaskId = null;
+                ClearSidebarMarker();
             };
         }
         if (rowVm.IsSelected)
@@ -9663,5 +9779,6 @@ public sealed partial class MainWindow : Window
     {
         public Dictionary<string, string> Personal { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> Shared { get; set; } = new(StringComparer.Ordinal);
+        public Dictionary<string, TodoTaskSortOptions> Sort { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }

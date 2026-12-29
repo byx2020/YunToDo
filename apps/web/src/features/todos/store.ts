@@ -1,6 +1,7 @@
 import type { PlannedHorizonBucket } from './date-utils'
 import type { GroupStorage } from './group-storage'
 import type { MyDayDisplayStrategy } from './myday-strategy'
+import type { SidebarItem, SidebarKey, SidebarOrder, SidebarTarget } from './sidebar-order'
 import type { StartupViewOption } from './startup-view'
 import type { AuthStatus } from '@/features/auth'
 import type {
@@ -13,7 +14,6 @@ import type {
   SyncNotice,
   TagFilter,
   TaskUpdatePatch,
-  TaskViewMode,
   TodoChecklistItem,
   TodoDateTime,
   TodoExportSnapshot,
@@ -29,6 +29,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { getDeploymentStorageSuffix, getTodoConfig } from '@/config/env'
 import { ReauthRequiredError, sharedTokenManager } from '@/features/auth'
+import { playCompletionSound, unlockCompletionSound } from '@/features/completion-sound'
 import {
   buildUpdatedTaskValue,
   computeNextOccurrence,
@@ -45,20 +46,22 @@ import {
   extractTagCounts,
   fitsMutationPayloadLimit,
   hasUnpairedSurrogate,
-  isReminderActive,
   matchesTagSearch,
+  parseReminderDate,
   readTaskTags,
   readTaskValueTags,
-  shiftReminderDateTime,
+  shiftTaskReminders,
   tagLookupKey,
   TodoApiError,
 } from '@/features/sync'
+import { importedActivity } from '@/features/sync/task-activity'
 import { formatDueDateMeta } from './date-utils'
 import { createDefaultGroupStorage } from './group-storage'
 import {
   loadMyDayDisplayStrategy,
   saveMyDayDisplayStrategy,
 } from './myday-strategy'
+import { groupKey, listKey, movedSiblings, orderedItems, sidebarSiblings } from './sidebar-order'
 import {
   loadLastNavTarget,
   loadStartupViewOption,
@@ -66,10 +69,11 @@ import {
   saveLastNavTarget,
   saveStartupViewOption,
 } from './startup-view'
+import { compareAsc, compareTaskByTimestampDesc, parseTimestampMs, sortActiveTasks, useTaskViewPreferences } from './task-view'
 import { useToast } from './use-toast'
 
 export type SmartViewKey = 'today' | 'important' | 'planned' | 'inbox' | 'all' | 'completed'
-export type TodoSortMode = 'updated' | 'created' | 'dueDate' | 'importance' | 'manual'
+export type { TodoSortMode } from './task-view'
 export type SyncOutcome = 'synced' | 'pending' | 'offline' | 'unauthenticated' | 'reauth_required' | 'conflict' | 'error' | 'aborted'
 export type ChecklistItemSelector = number | { id?: string, displayName: string, occurrence?: number }
 
@@ -115,6 +119,7 @@ export interface TodoTaskItem {
   value: TodoTaskValue
   createdAt: string | null
   updatedAt: string
+  lastActivityAt?: string
 }
 
 export interface PlannedTaskGroup {
@@ -132,7 +137,7 @@ export interface ViewProgress {
 
 export type ImportRecordInput
   = | { id: string, kind: 'list', value: TodoListValue, createdAt?: string | null, updatedAt?: string | null }
-    | { id: string, kind: 'task', value: TodoTaskValue, createdAt?: string | null, updatedAt?: string | null }
+    | { id: string, kind: 'task', value: TodoTaskValue, createdAt?: string | null, updatedAt?: string | null, lastActivityAt?: string | null }
 
 export interface ImportCommitResult {
   importedLists: number
@@ -193,36 +198,6 @@ export function normalizeListGroup(raw: unknown): TodoListGroupRef | null {
   return { id, name }
 }
 
-function compareAsc(a: string, b: string): number {
-  return a < b
-    ? -1
-    : a > b
-      ? 1
-      : 0
-}
-
-function parseTimestampMs(raw: string | null | undefined): number {
-  if (!raw)
-    return 0
-  const parsed = Date.parse(raw)
-  return Number.isFinite(parsed)
-    ? parsed
-    : 0
-}
-
-function compareTaskByTimestampDesc(
-  a: { id: string, updatedAt: string },
-  b: { id: string, updatedAt: string },
-  ta: string | null | undefined,
-  tb: string | null | undefined,
-): number {
-  const ma = parseTimestampMs(ta ?? a.updatedAt)
-  const mb = parseTimestampMs(tb ?? b.updatedAt)
-  if (ma !== mb)
-    return mb - ma
-  return a.id.localeCompare(b.id)
-}
-
 function formatLocalDateKey(date: Date = new Date()): string {
   const year = date.getFullYear()
   const month = String(date.getMonth() + 1).padStart(2, '0')
@@ -248,8 +223,24 @@ export function isTaskInMyDay(task: Pick<TodoTaskValue, 'myDayDate'>, today: str
   return typeof task.myDayDate === 'string' && task.myDayDate.trim() === today
 }
 
+export function isTaskCompletedOnDate(
+  task: Partial<Pick<TodoTaskValue, 'status' | 'completedDateTime'>>,
+  today: string,
+): boolean {
+  if (task.status !== 'completed')
+    return false
+  const rawDt = task.completedDateTime?.dateTime?.trim()
+  if (!rawDt)
+    return false
+  const normalizedTz = task.completedDateTime?.timeZone?.trim() || 'UTC'
+  const parsed = parseReminderDate({ dateTime: rawDt, timeZone: normalizedTz })
+  if (!parsed)
+    return false
+  return formatLocalDateKey(parsed) === today
+}
+
 export function isTaskInTodayView(
-  task: Pick<TodoTaskValue, 'myDayDate' | 'dueDateTime'>,
+  task: Pick<TodoTaskValue, 'myDayDate' | 'dueDateTime'> & Partial<Pick<TodoTaskValue, 'status' | 'completedDateTime'>>,
   today: string,
   strategy: MyDayDisplayStrategy = 'includeOverdue',
 ): boolean {
@@ -260,9 +251,13 @@ export function isTaskInTodayView(
   const dueDateKey = extractDueDateInput(task as TodoTaskValue)
   if (!dueDateKey)
     return false
+  if (dueDateKey === today)
+    return true
   if (strategy === 'todayOnly')
-    return dueDateKey === today
-  return dueDateKey <= today
+    return false
+  if (dueDateKey < today)
+    return task.status !== 'completed' || isTaskCompletedOnDate(task, today)
+  return false
 }
 
 function getSearchableNoteText(taskValue: TodoTaskValue): string {
@@ -290,6 +285,7 @@ export const useTodoStore = defineStore('todo', () => {
   const activeUid = ref<string>(GUEST_PARTITION)
   const recordsMap = shallowRef<Map<string, TodoRecord>>(new Map())
   const localGroups = ref<LocalListGroup[]>([])
+  const sidebarOrder = shallowRef<SidebarOrder>({})
   const pendingCount = ref(0)
   const guestMigratableCount = ref(0)
   const guestMigratableListCount = ref(0)
@@ -329,7 +325,6 @@ export const useTodoStore = defineStore('todo', () => {
       ? { type: 'smart', key: 'today' }
       : { type: 'smart', key: startupView.value },
   )
-  const sortMode = ref<TodoSortMode>('updated')
   const todayKey = ref(formatLocalDateKey())
   const nowMs = ref(Date.now())
   const selectedTaskId = ref<string | null>(null)
@@ -346,41 +341,6 @@ export const useTodoStore = defineStore('todo', () => {
         : { kind: 'all' }
     },
   })
-  const PERSONAL_VIEW_MODE_STORAGE_KEY = 'yunle:todo:view-mode'
-
-  function loadPersonalViewModeMap(): Record<string, TaskViewMode> {
-    if (typeof window === 'undefined')
-      return {}
-    try {
-      const raw = window.localStorage.getItem(PERSONAL_VIEW_MODE_STORAGE_KEY)
-      if (!raw)
-        return {}
-      const parsed = JSON.parse(raw) as Record<string, unknown>
-      const out: Record<string, TaskViewMode> = {}
-      for (const [k, v] of Object.entries(parsed)) {
-        if (v === 'flat' || v === 'byTag')
-          out[k] = v
-      }
-      return out
-    }
-    catch {
-      return {}
-    }
-  }
-
-  const viewModeByNavKey = ref<Record<string, TaskViewMode>>(loadPersonalViewModeMap())
-
-  function persistPersonalViewModeMap(next: Record<string, TaskViewMode>) {
-    if (typeof window === 'undefined')
-      return
-    try {
-      window.localStorage.setItem(PERSONAL_VIEW_MODE_STORAGE_KEY, JSON.stringify(next))
-    }
-    catch {
-      // Ignore quota / restricted storage errors
-    }
-  }
-
   watch(
     [
       () => JSON.stringify(activeNav.value),
@@ -447,6 +407,7 @@ export const useTodoStore = defineStore('todo', () => {
       id: record.id,
       version: record.version,
       value: record.value as TodoTaskValue,
+      lastActivityAt: record.lastActivityAt,
       createdAt: record.createdAt ?? null,
       updatedAt: record.updatedAt,
     }
@@ -495,6 +456,7 @@ export const useTodoStore = defineStore('todo', () => {
           id: record.id,
           version: record.version,
           value: record.value as TodoTaskValue,
+          lastActivityAt: record.lastActivityAt,
           createdAt: record.createdAt ?? null,
           updatedAt: record.updatedAt,
         })
@@ -550,7 +512,7 @@ export const useTodoStore = defineStore('todo', () => {
     return counts
   })
 
-  const listGroups = computed<TodoListGroupView[]>(() => {
+  const sidebarItems = computed<SidebarItem[]>(() => {
     const groupedLists = new Map<string, TodoListItem[]>()
     for (const list of lists.value) {
       if (!list.group)
@@ -562,7 +524,7 @@ export const useTodoStore = defineStore('todo', () => {
         groupedLists.set(list.group.id, [list])
     }
 
-    return [...localGroups.value]
+    const groups = [...localGroups.value]
       .sort((a, b) => a.order - b.order)
       .map((group) => {
         const members = groupedLists.get(group.id) ?? []
@@ -574,16 +536,32 @@ export const useTodoStore = defineStore('todo', () => {
           name: group.name,
           order: group.order,
           isExpanded: group.isExpanded,
-          lists: members,
+          lists: orderedItems(members, sidebarOrder.value[groupKey(group.id)], list => listKey(list.id)),
           openTaskCount,
         }
       })
+    const knownGroupIds = new Set(groups.map(group => group.id))
+    const roots: SidebarItem[] = groups.map(group => ({
+      key: groupKey(group.id),
+      group,
+    }))
+    for (const list of lists.value) {
+      if (!list.group || !knownGroupIds.has(list.group.id)) {
+        roots.push({
+          key: listKey(list.id),
+          list,
+        })
+      }
+    }
+    return orderedItems(roots, sidebarOrder.value.root, item => item.key)
   })
 
-  const ungroupedLists = computed<TodoListItem[]>(() => {
-    const knownGroupIds = new Set(localGroups.value.map(group => group.id))
-    return lists.value.filter(list => !list.group || !knownGroupIds.has(list.group.id))
-  })
+  const listGroups = computed<TodoListGroupView[]>(() => sidebarItems.value.flatMap(item => item.group
+    ? [item.group]
+    : []))
+  const ungroupedLists = computed<TodoListItem[]>(() => sidebarItems.value.flatMap(item => item.list
+    ? [item.list]
+    : []))
 
   const availableTags = computed(() => {
     return extractTagCounts(tasks.value.map(task => task.value)).map(entry => entry.label)
@@ -657,15 +635,11 @@ export const useTodoStore = defineStore('todo', () => {
     selectedTaskId.value = null
   }, { flush: 'sync' })
 
-  const currentViewMode = computed<TaskViewMode>(() => {
-    return viewModeByNavKey.value[currentNavViewKey.value] ?? 'flat'
-  })
-
-  function setViewMode(mode: TaskViewMode, navKey = currentNavViewKey.value) {
-    const next = { ...viewModeByNavKey.value, [navKey]: mode }
-    viewModeByNavKey.value = next
-    persistPersonalViewModeMap(next)
-  }
+  const { sortMode, ignoreOrganizing, currentViewMode, setViewMode } = useTaskViewPreferences(
+    () => lastViewScopeKey(activeUid.value),
+    () => currentNavViewKey.value,
+    false,
+  )
 
   const filteredTasks = computed(() => {
     const filter = tagFilter.value
@@ -687,47 +661,9 @@ export const useTodoStore = defineStore('todo', () => {
     if (activeNav.value.type === 'smart' && activeNav.value.key === 'completed')
       return []
     const active = filteredTasks.value.filter(task => task.value.status !== 'completed')
-    if (sortMode.value === 'created') {
-      return [...active].sort((a, b) => compareTaskByTimestampDesc(a, b, a.createdAt, b.createdAt))
-    }
-    if (sortMode.value === 'dueDate') {
-      return [...active].sort((a, b) => {
-        const da = extractDueDateInput(a.value)
-        const db = extractDueDateInput(b.value)
-        if (da && db)
-          return compareAsc(da, db) || compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
-        if (da)
-          return -1
-        if (db)
-          return 1
-        return compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
-      })
-    }
-    if (sortMode.value === 'importance') {
-      return [...active].sort((a, b) => {
-        const ia = a.value.importance === 'high'
-          ? 1
-          : 0
-        const ib = b.value.importance === 'high'
-          ? 1
-          : 0
-        return ib - ia || compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
-      })
-    }
-    if (sortMode.value === 'manual') {
-      return [...active].sort((a, b) => {
-        const sa = typeof a.value.sortOrder === 'number' && Number.isFinite(a.value.sortOrder)
-          ? a.value.sortOrder
-          : Number.POSITIVE_INFINITY
-        const sb = typeof b.value.sortOrder === 'number' && Number.isFinite(b.value.sortOrder)
-          ? b.value.sortOrder
-          : Number.POSITIVE_INFINITY
-        if (sa !== sb)
-          return sa - sb
-        return compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
-      })
-    }
-    return active
+    if (sortMode.value === 'updated' && !ignoreOrganizing.value)
+      return active
+    return sortActiveTasks(active, sortMode.value, ignoreOrganizing.value)
   })
 
   const completedTasks = computed(() => {
@@ -949,6 +885,7 @@ export const useTodoStore = defineStore('todo', () => {
       if (uid !== activeUid.value)
         return
       localGroups.value = groupStorage.loadGroups(uid)
+      sidebarOrder.value = groupStorage.loadOrder(uid)
       reconcileGroupsFromLists({ authoritative: false, uid, epoch: partitionEpoch })
     })
   }
@@ -1064,6 +1001,7 @@ export const useTodoStore = defineStore('todo', () => {
     activeUid.value = nextUid
     recordsMap.value = new Map()
     localGroups.value = groupStorage.loadGroups(nextUid)
+    sidebarOrder.value = groupStorage.loadOrder(nextUid)
     pendingCount.value = 0
     guestMigratableListCount.value = 0
     guestMigratableTaskCount.value = 0
@@ -1502,20 +1440,19 @@ export const useTodoStore = defineStore('todo', () => {
     }
     childValue.recurrence = nextOcc.nextRecurrence
 
-    if (isReminderActive(completedParentValue)) {
-      const shiftedReminder = shiftReminderDateTime(completedParentValue.reminderDateTime, currentDueKey, nextOcc.dueDateKey)
-      if (shiftedReminder) {
-        childValue.reminderDateTime = shiftedReminder
-        childValue.isReminderOn = true
-      }
-      else {
-        delete childValue.reminderDateTime
-        delete childValue.isReminderOn
-      }
+    const shiftedReminders = shiftTaskReminders(completedParentValue, currentDueKey, nextOcc.dueDateKey)
+    if (shiftedReminders.isReminderOn && shiftedReminders.reminderDateTime) {
+      childValue.reminderDateTime = shiftedReminders.reminderDateTime
+      childValue.isReminderOn = true
+      if (shiftedReminders.additionalReminders && shiftedReminders.additionalReminders.length > 0)
+        childValue.additionalReminders = shiftedReminders.additionalReminders
+      else
+        delete childValue.additionalReminders
     }
     else {
       delete childValue.reminderDateTime
       delete childValue.isReminderOn
+      delete childValue.additionalReminders
     }
 
     if (Array.isArray(completedParentValue.checklistItems) && completedParentValue.checklistItems.length) {
@@ -1550,12 +1487,25 @@ export const useTodoStore = defineStore('todo', () => {
     }
   }
 
+  function playForCurrentSession(uid: string, sessionId?: string | null) {
+    const expectedEpoch = partitionEpoch
+    const isCurrent = () => {
+      const auth = getAuth()
+      return partitionEpoch === expectedEpoch
+        && activeUid.value === uid
+        && (auth.uid ?? GUEST_PARTITION) === uid
+        && auth.sessionId === sessionId
+    }
+    if (isCurrent())
+      playCompletionSound(undefined, { isCurrent })
+  }
+
   async function commitTaskMutationWithRecurrence(
     current: TodoTaskItem,
     targetUid: string,
     targetEpoch: number,
     applyPatch: (task: TodoTaskValue) => TodoTaskValue | undefined,
-    options?: { deferPublish?: boolean, deferSync?: boolean },
+    options?: { deferPublish?: boolean, deferSync?: boolean, sessionId?: string | null },
   ): Promise<{
     ok: boolean
     record?: TodoRecord
@@ -1567,6 +1517,9 @@ export const useTodoStore = defineStore('todo', () => {
     parentSeq?: number
     childSeq?: number
   }> {
+    const sessionId = options?.sessionId !== undefined
+      ? options.sessionId
+      : getAuth().sessionId
     const localOnly = targetUid === GUEST_PARTITION
 
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1656,6 +1609,8 @@ export const useTodoStore = defineStore('todo', () => {
         recordsMap.value = nextRecords
         if (addedPending > 0)
           pendingCount.value += addedPending
+        if (parentSnap.status !== 'completed' && previewNext.status === 'completed')
+          playForCurrentSession(targetUid, sessionId)
         if (!options?.deferSync && canSyncRemotely())
           void syncNow()
       }
@@ -1756,6 +1711,9 @@ export const useTodoStore = defineStore('todo', () => {
   }
 
   async function updateTask(taskId: string, patch: TaskUpdatePatch): Promise<boolean> {
+    const initiatingSessionId = getAuth().sessionId
+    if (patch.status === 'completed')
+      unlockCompletionSound()
     const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
       const current = getTaskById(taskId)
       if (!current)
@@ -1768,6 +1726,7 @@ export const useTodoStore = defineStore('todo', () => {
         targetUid,
         targetEpoch,
         task => buildUpdatedTaskValue(task, patch),
+        { sessionId: initiatingSessionId },
       )
       return res.ok
     })
@@ -2003,6 +1962,8 @@ export const useTodoStore = defineStore('todo', () => {
   }
 
   async function completeTask(taskId: string): Promise<{ previousStatus: TodoStatus, seq: number, spawnedChildId?: string } | null> {
+    const initiatingSessionId = getAuth().sessionId
+    unlockCompletionSound()
     const result = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
       const current = getTaskById(taskId)
       if (!current || current.value.status === 'completed')
@@ -2018,6 +1979,7 @@ export const useTodoStore = defineStore('todo', () => {
           previousStatus = task.status
           return buildUpdatedTaskValue(task, { status: 'completed' })
         },
+        { sessionId: initiatingSessionId },
       )
       if (!res.ok || !res.record)
         return null
@@ -2123,6 +2085,10 @@ export const useTodoStore = defineStore('todo', () => {
   }
 
   async function toggleTaskComplete(taskId: string): Promise<boolean> {
+    const initiatingSessionId = getAuth().sessionId
+    const wasCompleted = getTaskById(taskId)?.value.status === 'completed'
+    if (!wasCompleted)
+      unlockCompletionSound()
     const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
       const current = getTaskById(taskId)
       if (!current)
@@ -2132,11 +2098,15 @@ export const useTodoStore = defineStore('todo', () => {
         targetUid,
         targetEpoch,
         (task) => {
+          // Ignore queued duplicate clicks and stale reopen actions.
+          if ((task.status === 'completed') !== wasCompleted)
+            return undefined
           const nextStatus: TodoStatus = task.status === 'completed'
             ? 'notStarted'
             : 'completed'
           return buildUpdatedTaskValue(task, { status: nextStatus })
         },
+        { sessionId: initiatingSessionId },
       )
       return res.ok
     })
@@ -2632,61 +2602,87 @@ export const useTodoStore = defineStore('todo', () => {
       ))
   }
 
+  function saveSidebarOrder(siblings: SidebarKey[], groupId: string | null) {
+    const order: SidebarOrder = {}
+    if (groupId === null) {
+      order.root = siblings
+    }
+    else if (sidebarOrder.value.root) {
+      const live = new Set(sidebarItems.value.map(item => item.key))
+      order.root = sidebarOrder.value.root.filter(key => live.has(key))
+    }
+    for (const group of listGroups.value) {
+      const key = groupKey(group.id)
+      if (group.id === groupId) {
+        order[key] = siblings
+      }
+      else if (sidebarOrder.value[key]) {
+        const live = new Set(group.lists.map(list => listKey(list.id)))
+        order[key] = sidebarOrder.value[key].filter(id => live.has(id))
+      }
+    }
+    groupStorage.saveOrder(activeUid.value, order)
+    sidebarOrder.value = order
+  }
+
+  async function moveSidebarItem(key: SidebarKey, target: SidebarTarget, expectedUid: string): Promise<boolean> {
+    const epoch = partitionEpoch
+    if (expectedUid !== activeUid.value)
+      return false
+    const list = key.startsWith('list:')
+      ? getListById(key.slice(5))
+      : null
+    if (!list && !sidebarItems.value.some(item => item.key === key && item.group))
+      return false
+    const next = movedSiblings(sidebarItems.value, key, target)
+    if (!next)
+      return false
+
+    // Only a change of membership belongs in the offline mutation queue.
+    if (list && (list.group?.id ?? null) !== target.groupId) {
+      if (!await assignListToGroup(list.id, target.groupId))
+        return false
+      if (expectedUid !== activeUid.value || epoch !== partitionEpoch)
+        return false
+      const current = sidebarSiblings(sidebarItems.value, target.groupId)
+      if (!current?.includes(key) || (target.before && !current.includes(target.before)))
+        return false
+      saveSidebarOrder(movedSiblings(sidebarItems.value, key, target) ?? current, target.groupId)
+    }
+    else {
+      saveSidebarOrder(next, target.groupId)
+    }
+    return true
+  }
+
+  function nudgeSidebarItem(key: SidebarKey, groupId: string | null, direction: 'up' | 'down'): boolean {
+    const siblings = sidebarSiblings(sidebarItems.value, groupId)
+    const index = siblings?.indexOf(key) ?? -1
+    const other = direction === 'up'
+      ? index - 1
+      : index + 1
+    if (!siblings || index < 0 || !siblings[other])
+      return false
+    siblings.splice(index, 1)
+    siblings.splice(other, 0, key)
+    saveSidebarOrder(siblings, groupId)
+    return true
+  }
+
   function moveGroup(groupId: string, direction: 'up' | 'down'): boolean {
-    const targetUid = activeUid.value
-    let changed = false
-    localGroups.value = groupStorage.updateGroups(targetUid, (current) => {
-      const index = current.findIndex(group => group.id === groupId)
-      if (index === -1)
-        return current
-      const targetIndex = direction === 'up'
-        ? index - 1
-        : index + 1
-      if (targetIndex < 0 || targetIndex >= current.length)
-        return current
-      const next = [...current]
-      const [moved] = next.splice(index, 1)
-      next.splice(targetIndex, 0, moved)
-      changed = true
-      return next.map((group, idx) => ({
-        ...group,
-        order: idx,
-      }))
-    })
-    return changed
+    return nudgeSidebarItem(groupKey(groupId), null, direction)
   }
 
   function reorderGroups(orderedIds: string[]): boolean {
-    const targetUid = activeUid.value
-    let changed = false
-    localGroups.value = groupStorage.updateGroups(targetUid, (current) => {
-      if (current.length <= 1)
-        return current
-      const byId = new Map(current.map(group => [group.id, group]))
-      const seen = new Set<string>()
-      const next: LocalListGroup[] = []
-      for (const id of orderedIds) {
-        if (seen.has(id))
-          continue
-        const matched = byId.get(id)
-        if (!matched)
-          continue
-        seen.add(id)
-        next.push(matched)
-      }
-      for (const group of current) {
-        if (!seen.has(group.id))
-          next.push(group)
-      }
-      changed = next.some((group, idx) => group.id !== current[idx]?.id)
-      if (!changed)
-        return current
-      return next.map((group, idx) => ({
-        ...group,
-        order: idx,
-      }))
-    })
-    return changed
+    const current = listGroups.value
+    const groups = orderedItems(current, orderedIds.map(groupKey), group => groupKey(group.id))
+    if (groups.every((group, i) => group.id === current[i].id))
+      return false
+    let index = 0
+    saveSidebarOrder(sidebarItems.value.map(item => item.group
+      ? groupKey(groups[index++].id)
+      : item.key), null)
+    return true
   }
 
   async function deleteList(listId: string, options?: { moveTasksToInbox?: boolean, deleteTasks?: boolean, expectedUid?: string }) {
@@ -2942,7 +2938,10 @@ export const useTodoStore = defineStore('todo', () => {
     ]
     if (!uniqueIds.length)
       return 0
+    if (completed)
+      unlockCompletionSound()
     const targetUid = activeUid.value
+    const sessionId = getAuth().sessionId
     const targetEpoch = partitionEpoch
     const staged = new Map<string, { record: TodoRecord, seq: number }>()
     let pendingDelta = 0
@@ -3021,6 +3020,8 @@ export const useTodoStore = defineStore('todo', () => {
     finally {
       publishDeferredBatch(staged, pendingDelta, targetUid, targetEpoch)
     }
+    if (completed && count > 0 && partitionEpoch === targetEpoch && activeUid.value === targetUid)
+      playForCurrentSession(targetUid, sessionId)
     return count
   }
 
@@ -3345,6 +3346,20 @@ export const useTodoStore = defineStore('todo', () => {
       return false
     if (val.reminderDateTime !== undefined && !isValidBackupDateTime(val.reminderDateTime))
       return false
+    if (val.additionalReminders !== undefined) {
+      if (!Array.isArray(val.additionalReminders) || val.additionalReminders.length > 4)
+        return false
+      const seenRemIds = new Set<string>()
+      for (const rem of val.additionalReminders) {
+        if (!isPlainRecord(rem))
+          return false
+        if (typeof rem.id !== 'string' || !rem.id.trim() || rem.id.trim().toLowerCase() === 'primary' || seenRemIds.has(rem.id.trim()))
+          return false
+        seenRemIds.add(rem.id.trim())
+        if (!isValidBackupDateTime(rem))
+          return false
+      }
+    }
     if (val.checklistItems !== undefined) {
       if (!Array.isArray(val.checklistItems))
         return false
@@ -3476,6 +3491,11 @@ export const useTodoStore = defineStore('todo', () => {
           id: normalizedId,
           kind: 'task',
           value: cloned,
+          ...(typeof rec.lastActivityAt === 'string' && rec.lastActivityAt.trim()
+            ? {
+                lastActivityAt: rec.lastActivityAt.trim(),
+              }
+            : {}),
           ...(typeof rec.createdAt === 'string' && rec.createdAt.trim()
             ? {
                 createdAt: rec.createdAt.trim(),
@@ -3614,6 +3634,7 @@ export const useTodoStore = defineStore('todo', () => {
           itemById.set(normalizedId, item)
           let createdAt = normalizeTs(item.createdAt)
           const updatedAt = normalizeTs(item.updatedAt)
+          const lastActivityAt = item.kind === 'task' && normalizeTs(item.lastActivityAt)
           if (createdAt && updatedAt && Date.parse(createdAt) > Date.parse(updatedAt))
             createdAt = updatedAt
           const mutationId = await deterministicMigrationId(targetUid, `backup-import:${normalizedId}`)
@@ -3625,6 +3646,9 @@ export const useTodoStore = defineStore('todo', () => {
             value: item.value,
             ...(createdAt
               ? { createdAt }
+              : {}),
+            ...(lastActivityAt
+              ? { lastActivityAt }
               : {}),
             ...(updatedAt
               ? { updatedAt }
@@ -3853,6 +3877,13 @@ export const useTodoStore = defineStore('todo', () => {
               ...(item.updatedAt !== undefined && item.updatedAt !== null
                 ? { updatedAt: item.updatedAt }
                 : {}),
+            }
+            if (item.kind === 'task' && item.lastActivityAt) {
+              patchedRecord.lastActivityAt = importedActivity(
+                item.lastActivityAt,
+                patchedRecord.createdAt,
+                patchedRecord.updatedAt,
+              )
             }
             await storage.putRecords(targetUid, [patchedRecord])
             finalRecord = patchedRecord
@@ -4160,6 +4191,7 @@ export const useTodoStore = defineStore('todo', () => {
     clearPendingStartupSharedList,
     activeNav,
     sortMode,
+    ignoreOrganizing,
     todayKey,
     nowMs,
     selectedTaskId,
@@ -4177,6 +4209,7 @@ export const useTodoStore = defineStore('todo', () => {
     deferredTaskErrors,
     lists,
     listGroups,
+    sidebarItems,
     ungroupedLists,
     tasks,
     listTitleMap,
@@ -4230,6 +4263,8 @@ export const useTodoStore = defineStore('todo', () => {
     ungroupLists,
     toggleGroupExpanded,
     moveGroup,
+    moveSidebarItem,
+    nudgeSidebarItem,
     reorderGroups,
     deleteList,
     exportJson,

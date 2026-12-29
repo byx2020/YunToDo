@@ -68,11 +68,13 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             value_json TEXT,
             created_at TEXT,
             updated_at TEXT NOT NULL,
+            last_activity_at TEXT,
             deleted_at TEXT,
             PRIMARY KEY (uid, id)
         );
         """)
         try ensureColumnExists(table: "todo_records", column: "created_at", definition: "TEXT")
+        try ensureColumnExists(table: "todo_records", column: "last_activity_at", definition: "TEXT")
         try executeUnprepared("""
         CREATE INDEX IF NOT EXISTS idx_records_uid_kind ON todo_records(uid, kind, deleted_at);
         """)
@@ -127,7 +129,30 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
 
     func tryListRecords(uid: String) throws -> [TodoRecord] {
         try withLockedDatabase { _ in
-            let sql = "SELECT id, kind, version, value_json, created_at, updated_at, deleted_at FROM todo_records WHERE uid = ?;"
+            let sql = "SELECT id, kind, version, value_json, created_at, updated_at, deleted_at, last_activity_at FROM todo_records WHERE uid = ?;"
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: uid)
+            var out: [TodoRecord] = []
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_ROW {
+                    if let rec = readRecordRow(stmt) {
+                        out.append(rec)
+                    }
+                } else if rc == SQLITE_DONE {
+                    break
+                } else {
+                    throw lastSqliteError()
+                }
+            }
+            return out
+        }
+    }
+
+    func tryListActiveRecords(uid: String) throws -> [TodoRecord] {
+        try withLockedDatabase { _ in
+            let sql = "SELECT id, kind, version, value_json, created_at, updated_at, deleted_at, last_activity_at FROM todo_records WHERE uid = ? AND deleted_at IS NULL AND value_json IS NOT NULL;"
             let stmt = try prepare(sql)
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, index: 1, value: uid)
@@ -329,8 +354,11 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                     version: canSafelyRebase ? max(existing.version, serverRecord.version) : existing.version,
                     valueJson: nextValueJson,
                     createdAt: existing.createdAt ?? serverRecord.createdAt,
-                    updatedAt: max(existing.updatedAt, serverRecord.updatedAt),
-                    deletedAt: existing.deletedAt
+                    updatedAt: TodoJson.laterTimestamp(existing.updatedAt, serverRecord.updatedAt),
+                    deletedAt: existing.deletedAt,
+                    lastActivityAt: TodoJson.laterTimestamp(
+                        existing.lastActivityAt ?? existing.updatedAt, serverRecord.lastActivityAt ?? serverRecord.updatedAt
+                    )
                 )
                 try upsertRecord(uid: uid, record: mergedRecord)
             } else if canSafelyRebase {
@@ -481,7 +509,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 valueJson: valueJson,
                 createdAt: persisted == nil ? nowIso : persisted?.createdAt,
                 updatedAt: nowIso,
-                deletedAt: valueJson == nil ? nowIso : nil
+                deletedAt: valueJson == nil ? nowIso : nil,
+                lastActivityAt: TodoJson.nextActivityAt(previous: persisted, valueJson: valueJson, now: nowIso)
             )
             try upsertRecord(uid: uid, record: optimisticRecord)
             return optimisticRecord
@@ -599,15 +628,17 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 valueJson: valueJson,
                 createdAt: persisted?.createdAt,
                 updatedAt: nowIso,
-                deletedAt: valueJson == nil ? nowIso : nil
+                deletedAt: valueJson == nil ? nowIso : nil,
+                lastActivityAt: TodoJson.nextActivityAt(previous: persisted, valueJson: valueJson, now: nowIso)
             )
             try upsertRecord(uid: uid, record: updatedParent)
 
             var spawnedSuccessor: TodoRecord?
-            if !wasCompleted,
+            let updatedValue = valueJson.flatMap { TodoJson.parseTaskValue($0) }
+            let newlyCompleted = !wasCompleted && updatedValue?.isCompleted == true
+            if newlyCompleted,
                let valueJson,
-               let parsed = TodoJson.parseTaskValue(valueJson),
-               parsed.isCompleted,
+               let parsed = updatedValue,
                let recurrence = parsed.recurrence,
                let nextOcc = TodoRecurrenceEngine.nextOccurrence(
                    from: parsed.dueDateKey,
@@ -638,13 +669,16 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 }
 
                 if let nextId = chosenId {
-                    let shiftedReminder = parsed.isReminderOn
-                        ? TodoRecurrenceEngine.shiftedReminderDateTime(
-                            from: parsed.reminderDateTime,
+                    let shiftedEntries: [TodoReminderEntry] = parsed.effectiveReminders.compactMap { entry in
+                        guard let shifted = TodoRecurrenceEngine.shiftedReminderDateTime(
+                            from: entry.asDateTime,
                             oldDueKey: parsed.dueDateKey,
                             nextDueKey: nextOcc.dueDateKey
-                        )
-                        : nil
+                        ) else {
+                            return nil
+                        }
+                        return TodoReminderEntry(id: entry.id, dateTime: shifted.dateTime, timeZone: shifted.timeZone)
+                    }
                     let uncheckedSteps = parsed.checklistItems.map { item in
                         TodoChecklistItem(
                             id: UUID().uuidString.lowercased(),
@@ -656,8 +690,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                         existingRawJson: valueJson,
                         status: .notStarted,
                         dueDateKey: .set(nextOcc.dueDateKey),
-                        reminderDateTime: .set(shiftedReminder),
-                        isReminderOn: .set(parsed.isReminderOn && shiftedReminder != nil),
+                        reminders: .set(shiftedEntries),
                         recurrence: .set(nextOcc.nextRecurrence),
                         myDayDate: .set(nil),
                         checklistItems: .set(uncheckedSteps),
@@ -703,7 +736,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
 
             return RecurringCompletionResult(
                 updatedParent: updatedParent,
-                spawnedSuccessor: spawnedSuccessor
+                spawnedSuccessor: spawnedSuccessor,
+                newlyCompleted: newlyCompleted
             )
         }
     }
@@ -743,7 +777,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             }
 
             var memberTasks: [TodoRecord] = []
-            let taskStmt = try prepare("SELECT id, kind, version, value_json, created_at, updated_at, deleted_at FROM todo_records WHERE uid = ? AND kind = 'task' AND deleted_at IS NULL AND value_json IS NOT NULL;")
+            let taskStmt = try prepare("SELECT id, kind, version, value_json, created_at, updated_at, deleted_at, last_activity_at FROM todo_records WHERE uid = ? AND kind = 'task' AND deleted_at IS NULL AND value_json IS NOT NULL;")
             defer { sqlite3_finalize(taskStmt) }
             bindText(taskStmt, index: 1, value: uid)
             while true {
@@ -828,7 +862,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                         valueJson: nextJson,
                         createdAt: task.createdAt,
                         updatedAt: nowIso,
-                        deletedAt: nil
+                        deletedAt: nil,
+                        lastActivityAt: task.lastActivityAt ?? task.updatedAt
                     )
                     try upsertRecord(uid: uid, record: updatedTask)
                 }
@@ -952,7 +987,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                     valueJson: nextJson,
                     createdAt: persisted.createdAt,
                     updatedAt: nowIso,
-                    deletedAt: nil
+                    deletedAt: nil,
+                    lastActivityAt: persisted.lastActivityAt ?? persisted.updatedAt
                 )
                 try upsertRecord(uid: uid, record: updatedTask)
                 moved += 1
@@ -1284,7 +1320,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
 
     private func readRecord(uid: String, id: String) throws -> TodoRecord? {
         let normalizedId = id.lowercased()
-        let sql = "SELECT id, kind, version, value_json, created_at, updated_at, deleted_at FROM todo_records WHERE uid = ? AND id = ? LIMIT 1;"
+        let sql = "SELECT id, kind, version, value_json, created_at, updated_at, deleted_at, last_activity_at FROM todo_records WHERE uid = ? AND id = ? LIMIT 1;"
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, index: 1, value: uid)
@@ -1301,8 +1337,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
 
     private func upsertRecord(uid: String, record: TodoRecord) throws {
         let sql = """
-        INSERT OR REPLACE INTO todo_records (uid, id, kind, version, value_json, created_at, updated_at, deleted_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        INSERT OR REPLACE INTO todo_records (uid, id, kind, version, value_json, created_at, updated_at, deleted_at, last_activity_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -1314,6 +1350,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
         bindOptionalText(stmt, index: 6, value: record.createdAt)
         bindText(stmt, index: 7, value: record.updatedAt)
         bindOptionalText(stmt, index: 8, value: record.deletedAt)
+        bindOptionalText(stmt, index: 9, value: record.lastActivityAt)
         try stepDone(stmt)
     }
 
@@ -1437,7 +1474,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             valueJson: valueJson,
             createdAt: createdAt,
             updatedAt: updatedAt,
-            deletedAt: deletedAt
+            deletedAt: deletedAt,
+            lastActivityAt: columnText(stmt, index: 7)
         )
     }
 

@@ -7,6 +7,10 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.local.SqliteTodoLocalStore
 import `fun`.yunle.todo.data.model.ListGroupPreferences
+import `fun`.yunle.todo.data.model.ListSidebar
+import `fun`.yunle.todo.data.model.SidebarDrop
+import `fun`.yunle.todo.data.model.SidebarItem
+import `fun`.yunle.todo.data.model.SidebarTarget
 import `fun`.yunle.todo.data.model.MutationSuccessResponse
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.QueuedMutation
@@ -18,6 +22,7 @@ import `fun`.yunle.todo.data.model.TodoRecord
 import `fun`.yunle.todo.data.model.TodoRecordKind
 import `fun`.yunle.todo.data.model.TodoRecurrenceEngine
 import `fun`.yunle.todo.data.model.TodoRecurrencePreset
+import `fun`.yunle.todo.data.model.TodoReminderEntry
 import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
@@ -37,7 +42,10 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35])
 class TodoRepositoryTest {
 
-    private fun createRepository(onChanged: () -> Unit = {}): TodoRepository {
+    private fun createRepository(
+        onCompleted: () -> Unit = {},
+        onChanged: () -> Unit = {},
+    ): TodoRepository {
         val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
         val noopApi = object : TodoApiClient {
             override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?) =
@@ -50,7 +58,45 @@ class TodoRepositoryTest {
             localStore = store,
             syncEngine = TodoSyncEngine(store, noopApi),
             onDataChanged = onChanged,
+            onTaskCompleted = onCompleted,
         )
+    }
+
+    @Test
+    fun chimeOnlyAfterLocalCompletion() {
+        val context: android.app.Application = RuntimeEnvironment.getApplication()
+        var plays = 0
+        val sound = CompletionSound(context) { plays++ }
+        assertTrue(sound.enabled)
+        val repo = createRepository(onCompleted = sound::onCompleted)
+        val id = repo.createTask(title = "提示音")!!.id
+        repo.toggleTaskCompleted(id)
+        assertEquals(1, plays)
+        repo.setTaskStatus(id, TodoStatus.COMPLETED)
+        repo.toggleTaskCompleted(id)
+        repo.undoTaskCompletion(id, TodoStatus.COMPLETED)
+        repo.toggleTaskCompleted("missing")
+        assertFalse(repo.completeTaskFromWidget(id, "wrong-account"))
+        assertEquals(1, plays)
+
+        repo.setTaskStatus(id, TodoStatus.NOT_STARTED)
+        assertTrue(repo.completeTaskFromWidget(id, repo.activeUid))
+        assertFalse(repo.completeTaskFromWidget(id, repo.activeUid))
+        assertEquals(2, plays)
+        sound.enabled = false
+        assertFalse(CompletionSound(context).enabled)
+        repo.updateTask(id, completed = false)
+        repo.updateTask(id, completed = true)
+        sound.enabled = true
+        repo.setActiveSession("other", "session")
+        val remote = TodoRecord(
+            id = "remote", kind = TodoRecordKind.TASK, version = 1,
+            valueJson = """{"title":"同步完成","status":"completed"}""",
+            updatedAt = "2026-12-01T12:00:00Z",
+        )
+        assertTrue(repo.applyAuthoritativeServerRecord("other", remote))
+        repo.setActiveSession("local", null)
+        assertEquals(2, plays)
     }
 
     @Test
@@ -698,6 +744,103 @@ class TodoRepositoryTest {
     }
 
     @Test
+    fun sidebarMovesOutAboveFirstCollapsedGroupAndKeepsEachAccountOrder() {
+        var changes = 0
+        val repo = createRepository { changes++ }
+        val archive = TodoListGroupRef("archive", "归档")
+        val misc = TodoListGroupRef("misc", "琐事")
+        repo.createList("出行", archive)!!
+        val ai = SidebarItem.ListItem(repo.createList("AI 自动化", misc)!!.id)
+        val other = SidebarItem.ListItem(repo.createList("采购", misc)!!.id)
+        val reading = SidebarItem.ListItem(repo.createList("阅读")!!.id)
+        val first = SidebarItem.Group(archive.id)
+        val second = SidebarItem.Group(misc.id)
+        fun layout() = repo.snapshot.value.let { ListSidebar(it.lists, it.groupPreferences) }
+        repo.reorderListGroups(listOf(archive.id, misc.id))
+        repo.toggleListGroupCollapsed(archive.id)
+        val drop = layout().drop(ai, first, .12f)!!
+        assertEquals(SidebarDrop.Edge.BEFORE, drop.edge)
+        assertTrue(repo.moveSidebarItem(ai, drop.target, "local"))
+        assertEquals(listOf(ai, first, second, other, reading), layout().rows)
+        assertNull(layout().parent(ai))
+        assertTrue(layout().groups.first().isCollapsed)
+        val membershipChanges = changes
+        assertTrue(repo.moveSidebarItem(second, SidebarTarget(null, ai), "local"))
+        assertEquals(listOf(second, other, ai, first, reading), layout().rows)
+        assertEquals(membershipChanges, changes)
+        assertFalse(repo.moveSidebarItem(second, SidebarTarget(null, ai), "local"))
+        assertFalse(repo.moveSidebarItem(second, SidebarTarget(archive.id, null), "local"))
+        assertFalse(repo.moveSidebarItem(ai, SidebarTarget(null, SidebarItem.Group("gone")), "local"))
+        assertFalse(repo.moveSidebarItem(SidebarItem.ListItem("gone"), drop.target, "local"))
+
+        repo.setActiveSession("another", null)
+        assertFalse(repo.moveSidebarItem(ai, drop.target, "local"))
+        assertTrue(repo.snapshot.value.groupPreferences.rootOrder.isEmpty())
+        repo.setActiveSession("local", null)
+        repo.renameListGroup(archive.id, "存档")
+        assertTrue(layout().groupsById.getValue(archive.id).isCollapsed)
+        assertEquals(listOf(second, other, ai, first, reading), layout().rows)
+        repo.reorderListGroups(listOf(archive.id, misc.id))
+        assertEquals(listOf(first, ai, second, reading), layout().roots)
+    }
+
+    @Test
+    fun sidebarChildGapsAndFolderCentersChangeMembershipOnlyWhenCrossingGroups() {
+        val repo = createRepository()
+        val owner = "owner"
+        repo.setActiveSession(owner, "session")
+        val group = TodoListGroupRef("target", "工作")
+        val a = SidebarItem.ListItem(repo.createList("A", group)!!.id)
+        val b = SidebarItem.ListItem(repo.createList("B", group)!!.id)
+        val c = SidebarItem.ListItem(repo.createList("C", TodoListGroupRef("old", "临时"))!!.id)
+        val g = SidebarItem.Group(group.id)
+        fun layout() = repo.snapshot.value.let { ListSidebar(it.lists, it.groupPreferences) }
+        val original = repo.snapshot.value.pendingMutationCount
+        assertEquals(SidebarDrop.Edge.INSIDE, layout().drop(c, g, .50f)!!.edge)
+        assertEquals(b, layout().drop(c, g, .90f)!!.marker)
+        assertNull(layout().drop(g, b, .5f))
+        assertTrue(repo.moveSidebarItem(c, layout().drop(c, b, .1f)!!.target, owner))
+        assertEquals(listOf(g, a, c, b), layout().rows)
+        assertTrue(repo.moveSidebarItem(b, layout().drop(b, a, .2f)!!.target, owner))
+        assertEquals(listOf(g, b, a, c), layout().rows)
+        assertEquals(original + 1, repo.snapshot.value.pendingMutationCount)
+        assertEquals(group.id, layout().drop(a, c, .6f)!!.target.groupId)
+        assertTrue(repo.moveSidebarItem(c, layout().drop(c, c, .97f)!!.target, owner))
+        assertEquals(listOf(g, c), layout().roots)
+        assertEquals(original + 2, repo.snapshot.value.pendingMutationCount)
+        assertEquals(repo.snapshot.value.groupPreferences,
+            ListGroupPreferences.fromJson(repo.snapshot.value.groupPreferences.toJson()))
+    }
+
+    @Test
+    fun incompleteSidebarGroupMetadataStillDisplaysEachListOnce() {
+        val repo = createRepository()
+        val first = repo.createList("出行")!!
+        val second = repo.createList("AI 自动化")!!
+        val lists = listOf(
+            first.copy(value = first.value.copy(groupId = " archive ", groupName = "归档")),
+            second.copy(value = second.value.copy(groupId = "archive", groupName = " ")),
+        )
+        val folder = SidebarItem.Group("archive")
+        val child = SidebarItem.ListItem(first.id)
+        val loose = SidebarItem.ListItem(second.id)
+        val prefs = ListGroupPreferences().withSidebarOrder(listOf(loose, folder), null, lists)
+        val layout = ListSidebar(lists, prefs)
+        assertEquals(listOf(loose, folder, child), layout.rows)
+        assertNull(layout.parent(loose))
+        assertEquals(folder.id, layout.parent(child))
+        assertNull(layout.step(child, 0))
+    }
+
+    @Test
+    fun sidebarParsesOlderPreferencesAndSeparatesGroupAndListIds() {
+        val old = ListGroupPreferences.fromJson("""{"collapsedGroupIds":["b"],"groupOrder":["b","a"]}""")
+        assertEquals(ListGroupPreferences(setOf("b"), listOf("b", "a")), old)
+        val prefs = ListGroupPreferences.fromJson("""{"rootOrder":["list:x","group:x",null,"bad","group:x"]}""")
+        assertEquals(listOf(SidebarItem.ListItem("x"), SidebarItem.Group("x")), prefs.rootOrder)
+    }
+
+    @Test
     fun batchUpdateOverdueDueDateAndRestoreSkipsCompletedAndNonOverdue() {
         val repo = createRepository()
         val today = java.time.LocalDate.of(2026, 12, 21)
@@ -800,5 +943,46 @@ class TodoRepositoryTest {
         )
         assertEquals(listOf("带空格"), afterToggleAndRemove.map { it.displayName })
         assertTrue(afterToggleAndRemove[0].isChecked)
+    }
+
+    @Test
+    fun recurringCompletionShiftsAdditionalRemindersAndSnoozeTargetsSingleReminder() {
+        val repo = createRepository()
+        val recurrence = TodoRecurrenceEngine.buildRecurrence(TodoRecurrencePreset.MONTHLY, "2027-01-14")
+        val created = repo.createTask(
+            title = "吃药",
+            dueDateKey = "2027-01-14",
+            recurrence = recurrence,
+        )!!
+        val withMulti = repo.updateTask(
+            taskId = created.id,
+            reminders = OptionalPatch.Set(
+                listOf(
+                    TodoReminderEntry(id = "primary", dateTime = "2027-01-14T12:30:00", timeZone = "Asia/Shanghai"),
+                    TodoReminderEntry(id = "rem-eve", dateTime = "2027-01-14T18:30:00", timeZone = "Asia/Shanghai"),
+                ),
+            ),
+        )!!
+        assertEquals(2, withMulti.value.effectiveReminders().size)
+
+        val snoozeTarget = java.time.ZonedDateTime.parse("2027-01-14T19:00:00+08:00")
+        val snoozed = repo.snoozeTaskReminder(
+            taskId = created.id,
+            reminderId = "rem-eve",
+            snoozeUntil = snoozeTarget,
+        )!!
+        assertEquals(2, snoozed.value.effectiveReminders().size)
+        assertEquals("2027-01-14T12:30:00", snoozed.value.reminderDateTime?.dateTime)
+        assertEquals("rem-eve", snoozed.value.additionalReminders[0].id)
+
+        repo.toggleTaskCompleted(created.id)
+        val successor = repo.snapshot.value.tasks.firstOrNull { it.id != created.id && it.value.title == "吃药" }
+        assertNotNull(successor)
+        assertEquals("2027-02-14", successor!!.value.dueDateKey)
+        assertEquals(true, successor.value.isReminderOn)
+        assertEquals("2027-02-14T12:30:00", successor.value.reminderDateTime?.dateTime)
+        assertEquals(1, successor.value.additionalReminders.size)
+        assertEquals("rem-eve", successor.value.additionalReminders[0].id)
+        assertTrue(successor.value.additionalReminders[0].dateTime.startsWith("2027-02-14T"))
     }
 }

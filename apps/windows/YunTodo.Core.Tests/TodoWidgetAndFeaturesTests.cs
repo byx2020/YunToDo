@@ -29,6 +29,26 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task QuickAddPromotesNewListsAndLatestTaskWithoutReorderingSidebar()
+    {
+        var today = new DateOnly(2026, 12, 14);
+        await using var repo = new TodoRepository(_tempDir);
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
+        await vm.InitializeAsync(TodoDeploymentConfig.Official, AuthSnapshot.Guest);
+
+        var first = await repo.CreateListAsync("A");
+        var second = await repo.CreateListAsync("B");
+        await vm.ReloadSnapshotAsync();
+        var original = vm.CustomLists.Select(l => l.Id).ToArray();
+        Assert.Equal(second, vm.GetQuickAddLists()[0].Id);
+        Assert.Equal(original, vm.CustomLists.Select(l => l.Id));
+
+        await repo.CreateTaskAsync("写周报", listId: first, today: today);
+        await vm.ReloadSnapshotAsync();
+        Assert.Equal(first, vm.GetQuickAddLists()[0].Id);
+    }
+
+    [Fact]
     public async Task SetAndRemoveListGroupSetsRemoveGroupOutboxFlag()
     {
         await using var repo = new TodoRepository(_tempDir);
@@ -127,6 +147,134 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         using var dataDoc = JsonDocument.Parse(dataJson);
         Assert.False(dataDoc.RootElement.GetProperty("showEmpty").GetBoolean());
         Assert.Equal("★ 今日任务 A", dataDoc.RootElement.GetProperty("tasks")[0].GetProperty("title").GetString());
+    }
+
+    [Fact]
+    public void SidebarDropDistinguishesGroupCenterFromTopLevelAndChildGaps()
+    {
+        var folder = new TodoListGroup { Id = "archive", Name = "A" };
+        var other = new TodoListGroup { Id = "other", Name = "B" };
+        var sidebar = new ListSidebarLayout([
+            new("first", "A", folder, 1, 0),
+            new("last", "B", folder, 1, 0),
+            new("child", "C", other, 1, 0),
+            new("archive", "AI 自动化", null, 1, 0),
+        ], ListGroupPreferences.Empty);
+        var ai = SidebarItem.List("archive");
+        var archive = SidebarItem.Group("archive");
+        var group = SidebarItem.Group("other");
+        var last = SidebarItem.List("last");
+        Assert.Equal([archive, group, ai], sidebar.Roots);
+        Assert.Equal(new SidebarDrop(new(null, archive), archive, SidebarEdge.Before), sidebar.Drop(ai, archive, 0.29));
+        Assert.Equal(new SidebarDrop(new("archive", null), archive, SidebarEdge.Inside), sidebar.Drop(ai, archive, 0.5));
+        Assert.Equal(new SidebarDrop(new(null, group), last, SidebarEdge.After), sidebar.Drop(ai, archive, 0.86));
+        Assert.Equal(new SidebarDrop(new("archive", null), last, SidebarEdge.After), sidebar.Drop(ai, last, 0.65));
+        Assert.Equal(new SidebarTarget(null, group), sidebar.Drop(last, last, 0.94)?.Target);
+        Assert.Equal(new SidebarTarget(null, group), sidebar.Drop(group, last, 0.15)?.Target);
+        Assert.Null(sidebar.Drop(archive, last, 0.5));
+        Assert.Null(sidebar.Drop(archive, archive, 0.5));
+        Assert.Null(sidebar.Step(archive, -1));
+        Assert.Null(sidebar.Step(ai, 1));
+        Assert.Equal(new SidebarTarget(null, null), sidebar.Step(group, 1));
+    }
+
+    [Fact]
+    public async Task SidebarMovesAboveCollapsedGroupAndPersistsAcrossAccountsWithoutSyncingPositions()
+    {
+        var account = new TodoPartitionKey("official", "sidebar");
+        var today = new DateOnly(2026, 12, 29);
+        var archive = SidebarItem.Group("archive");
+        var misc = SidebarItem.Group("misc");
+        SidebarItem ai;
+        await using (var repo = new TodoRepository(_tempDir))
+        {
+            await repo.InitializeAsync(account);
+            var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
+            ai = SidebarItem.List(await repo.CreateListAsync("AI 自动化"));
+            await repo.SetListGroupAsync(ai.Id, "misc", "B-琐事");
+            await repo.SetListGroupAsync(await repo.CreateListAsync("采购"), "misc", "B-琐事");
+            await repo.SetListGroupAsync(await repo.CreateListAsync("出行"), "archive", "A-归档");
+            await vm.ToggleListGroupCollapsedAsync("archive");
+            var generation = vm.SidebarGeneration;
+            var above = new SidebarTarget(null, archive);
+            Assert.True(await vm.MoveSidebarItemAsync(ai, above, generation));
+            Assert.Equal([ai, archive, misc], vm.Sidebar.Roots);
+            Assert.True(vm.Sidebar.Groups[0].IsCollapsed);
+            Assert.Null(Assert.Single(vm.Sidebar.Rows, r => r.Item == ai).List!.Group);
+            var pending = await repo.GetOutboxAsync();
+            Assert.True(Assert.Single(pending, m => m.RecordId == ai.Id).RemoveGroup);
+
+            Assert.False(await vm.MoveSidebarItemAsync(ai, above, generation));
+            Assert.False(await vm.MoveSidebarItemAsync(archive, new("misc", null), generation));
+            Assert.False(await vm.MoveSidebarItemAsync(ai, new(null, SidebarItem.List("gone")), generation));
+            Assert.True(await vm.MoveSidebarItemAsync(misc, new(null, ai), generation));
+            Assert.Equal([misc, ai, archive], vm.Sidebar.Roots);
+            Assert.Equal("采购", vm.Sidebar.Rows[1].List!.Title);
+            Assert.Equal(pending, await repo.GetOutboxAsync());
+
+            await repo.SwitchPartitionAsync(new TodoPartitionKey("other", "sidebar"));
+            Assert.Empty((await repo.GetListGroupPreferencesAsync()).RootOrder);
+            await repo.SwitchPartitionAsync(account);
+            Assert.False(await vm.MoveSidebarItemAsync(archive, new(null, misc), generation));
+        }
+
+        await using var reopened = new TodoRepository(_tempDir);
+        await reopened.InitializeAsync(account);
+        var restored = new TodoWorkspaceViewModel(reopened, () => null, () => today);
+        await restored.ReloadSnapshotAsync();
+        Assert.Equal([misc, ai, archive], restored.Sidebar.Roots);
+        Assert.True(restored.Sidebar.Groups[1].IsCollapsed);
+    }
+
+    [Fact]
+    public async Task ConcurrentCollapseAndSidebarMovePreserveBothPreferences()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(TodoPartitionKey.Guest());
+        await repo.SetListGroupAsync(await repo.CreateListAsync("出行"), "archive", "归档");
+        var ai = SidebarItem.List(await repo.CreateListAsync("AI 自动化"));
+        var folder = SidebarItem.Group("archive");
+        for (var i = 0; i < 10; i++)
+        {
+            var first = i % 2 == 0;
+            var move = repo.MoveSidebarItemAsync(ai, new(null, first ? folder : null), repo.PartitionGeneration);
+            await Task.WhenAll(move, repo.ToggleListGroupCollapsedAsync(folder.Id));
+            Assert.True(await move);
+            var prefs = await repo.GetListGroupPreferencesAsync();
+            Assert.Equal(first, prefs.IsCollapsed(folder.Id));
+            Assert.Equal(first ? ai.Key : folder.Key, prefs.RootOrder[0]);
+        }
+        Assert.Empty(await repo.GetOutboxAsync());
+    }
+
+    [Fact]
+    public async Task SidebarChildReorderAndCrossGroupInsertRetainOnlyTheMembershipMutation()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(new TodoPartitionKey("official", "sidebar-children"));
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => new DateOnly(2026, 12, 29));
+        var first = SidebarItem.List(await repo.CreateListAsync("A"));
+        var second = SidebarItem.List(await repo.CreateListAsync("B"));
+        var source = SidebarItem.List(await repo.CreateListAsync("C"));
+        await repo.SetListGroupAsync(first.Id, "target", "A-归档");
+        await repo.SetListGroupAsync(second.Id, "target", "A-归档");
+        await repo.SetListGroupAsync(source.Id, "source", "B-琐事");
+        await vm.ReloadSnapshotAsync();
+        var before = await repo.GetOutboxAsync();
+        var target = new SidebarTarget("target", first);
+        Assert.True(await vm.MoveSidebarItemAsync(second, target, vm.SidebarGeneration));
+        Assert.Equal(before, await repo.GetOutboxAsync());
+        await vm.ToggleListGroupCollapsedAsync("target");
+        Assert.True(await vm.MoveSidebarItemAsync(source, target, vm.SidebarGeneration));
+        var folder = Assert.Single(vm.Sidebar.Groups);
+        Assert.False(folder.IsCollapsed);
+        Assert.Equal(["B", "C", "A"], folder.Lists.Select(l => l.Title).ToArray());
+        var after = await repo.GetOutboxAsync();
+        Assert.Equal(before.Where(m => m.RecordId != source.Id), after.Where(m => m.RecordId != source.Id));
+        var changed = Assert.Single(after, m => m.RecordId == source.Id);
+        Assert.False(changed.RemoveGroup);
+        Assert.Equal("target", TodoJson.ParseListValue(changed.PayloadJson)!.Group!.Id);
+        Assert.DoesNotContain("Order", changed.PayloadJson, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -242,6 +390,11 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
             tagFilter: TodoTagFilter.All);
 
         Assert.Equal(["前端", "QA", "后端", "设计", TodoTagHelper.UncategorizedLabel], groupsAll.Select(g => g.Label).ToArray());
+        var colors = TodoTagHelper.GroupTasksByTag(
+            new[] { "蓝色类别", "Work", "红色类别", "iOS", "红色类别" }.Select((tag, i) => (tag, i)).ToList(),
+            item => [item.tag], groupTags: ["iOS"]);
+        Assert.Equal(["iOS", "红色类别", "蓝色类别", "Work"], colors.Select(g => g.Label).ToArray());
+        Assert.Equal([2, 4], colors[1].Items.Select(item => item.i).ToArray());
         Assert.True(groupsAll[1].IsPinned);
         Assert.Empty(groupsAll[1].Items); // Pinned empty group still appears for All filter with no search.
         Assert.Equal(["1"], groupsAll[0].Items.Select(i => i.Id).ToArray()); // Task 1 placed only under first matching pinned tag ("前端"), not duplicated under "后端".
@@ -655,6 +808,30 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         var shiftedWindow = TodoReminderSelection.SelectUpcoming(tasks, now);
         Assert.Equal("task-49", shiftedWindow[^1].TaskId);
         Assert.NotEqual(sig1, TodoReminderSelection.BuildSignature(shiftedWindow));
+    }
+
+    [Fact]
+    public void ReminderSelectionHonorsNamedTimeZoneAndExplicitOffsets()
+    {
+        var expectedUtc = new DateTimeOffset(2027, 1, 14, 4, 30, 0, TimeSpan.Zero);
+
+        var namedParsed = TodoReminderSelection.TryParseReminderUtc(
+            new TodoDateTime { DateTime = "2027-01-14T12:30:00", TimeZone = "Asia/Shanghai" },
+            out var namedUtc);
+        Assert.True(namedParsed);
+        Assert.Equal(expectedUtc, namedUtc);
+
+        var offsetParsed = TodoReminderSelection.TryParseReminderUtc(
+            new TodoDateTime { DateTime = "2027-01-14T12:30:00+08:00", TimeZone = "Asia/Shanghai" },
+            out var offsetUtc);
+        Assert.True(offsetParsed);
+        Assert.Equal(expectedUtc, offsetUtc);
+
+        var compactOffsetParsed = TodoReminderSelection.TryParseReminderUtc(
+            new TodoDateTime { DateTime = "2027-01-14T12:30:00+0800" },
+            out var compactOffsetUtc);
+        Assert.True(compactOffsetParsed);
+        Assert.Equal(expectedUtc, compactOffsetUtc);
     }
 
     [Fact]
@@ -1579,5 +1756,36 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         Assert.Single(visible, l => l.Id == "list-1");
         var (loadedSnap, _) = await store.GetSnapshotAsync("list-1");
         Assert.NotNull(loadedSnap);
+    }
+
+    [Fact]
+    public void MultiReminderSelectionGeneratesUniqueTagsWithinLimit()
+    {
+        var now = new DateTimeOffset(2027, 1, 14, 1, 0, 0, TimeSpan.Zero);
+        var task = new TodoTaskItem(
+            "11111111-1111-4111-8111-111111111111",
+            new TodoTaskValue
+            {
+                Title = "吃药",
+                Status = TodoStatus.NotStarted,
+                IsReminderOn = true,
+                ReminderDateTime = new TodoDateTime { DateTime = "2027-01-14T04:30:00Z", TimeZone = "UTC" },
+                AdditionalReminders =
+                [
+                    new TodoReminderEntry { Id = "rem-eve", DateTime = "2027-01-14T10:30:00Z", TimeZone = "UTC" },
+                ],
+            },
+            1,
+            "2027-01-14T00:00:00Z");
+
+        var upcoming = TodoReminderSelection.SelectUpcoming([task], now);
+        Assert.Equal(2, upcoming.Count);
+        var tag0 = TodoReminderSelection.BuildNotificationTag(upcoming[0]);
+        var tag1 = TodoReminderSelection.BuildNotificationTag(upcoming[1]);
+        Assert.NotEqual(tag0, tag1);
+        Assert.True(tag0.Length <= 16);
+        Assert.True(tag1.Length <= 16);
+        Assert.Equal(TodoReminderEntry.PrimaryId, upcoming[0].ReminderId);
+        Assert.Equal("rem-eve", upcoming[1].ReminderId);
     }
 }

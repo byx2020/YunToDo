@@ -15,9 +15,11 @@ import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { getDeploymentId, getTodoConfig } from '@/config/env'
 import { sharedTokenManager } from '@/features/auth'
+import { playCompletionSound, unlockCompletionSound } from '@/features/completion-sound'
 import { extractTagCounts, matchesTagSearch, normalizeGroupTags, readTaskValueTags, tagLookupKey } from '@/features/sync'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
+import { sortActiveTasks, useTaskViewPreferences } from '../todos/task-view'
 import { createSharedApiClient, SharedApiError } from './api-client'
 
 export interface SharedStoreDeps {
@@ -81,7 +83,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       : sharedTokenManager.getSnapshot()
   }
 
-  function currentScope(): { key: string, uid: string, sessionId: string } | null {
+  function currentScope(): { key: string, uid: string, sessionId: string, viewScope: string } | null {
     const auth = getAuth()
     if (auth.status !== 'authenticated' || !auth.uid || !auth.sessionId)
       return null
@@ -91,7 +93,12 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     const key = buildScopeKey(deploymentId, auth.uid, auth.sessionId)
     if (!key)
       return null
-    return { key, uid: auth.uid, sessionId: auth.sessionId }
+    return {
+      key,
+      uid: auth.uid,
+      sessionId: auth.sessionId,
+      viewScope: JSON.stringify([deploymentId, auth.uid]),
+    }
   }
 
   function checkOnline(): boolean {
@@ -101,6 +108,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
   }
 
   const boundScopeKey = ref<string | null>(null)
+  const boundViewScope = ref<string | null>(null)
   const lists = shallowRef<SharedListSummary[]>([])
   const snapshotsByListId = shallowRef<Map<string, SharedListSnapshot>>(new Map())
   const snapshotRevisionByListId = shallowRef<Map<string, string>>(new Map())
@@ -123,40 +131,6 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
         : { kind: 'all' }
     },
   })
-  const SHARED_VIEW_MODE_STORAGE_KEY = 'yunle:todo:shared-view-mode'
-
-  function loadViewModeMap(): Record<string, TaskViewMode> {
-    if (typeof window === 'undefined')
-      return {}
-    try {
-      const raw = window.localStorage.getItem(SHARED_VIEW_MODE_STORAGE_KEY)
-      if (!raw)
-        return {}
-      const parsed = JSON.parse(raw) as Record<string, unknown>
-      const out: Record<string, TaskViewMode> = {}
-      for (const [k, v] of Object.entries(parsed)) {
-        if (v === 'flat' || v === 'byTag')
-          out[k] = v
-      }
-      return out
-    }
-    catch {
-      return {}
-    }
-  }
-
-  const viewModeByListId = ref<Record<string, TaskViewMode>>(loadViewModeMap())
-
-  function persistViewModeMap(next: Record<string, TaskViewMode>) {
-    if (typeof window === 'undefined')
-      return
-    try {
-      window.localStorage.setItem(SHARED_VIEW_MODE_STORAGE_KEY, JSON.stringify(next))
-    }
-    catch {
-      // Ignore storage quota / private mode failures
-    }
-  }
   let syncedProfileKey: string | null = null
   let inventoryMutationEpoch = 0
   let inventoryRequestSeq = 0
@@ -165,6 +139,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
   const snapshotRequestSeqByListId = new Map<string, number>()
   const appliedSnapshotSeqByListId = new Map<string, number>()
   const appliedMutationRevisionByListId = new Map<string, string>()
+  const playedCompletionKeys = new Set<string>()
 
   function maxRevision(a: string | null | undefined, b: string | null | undefined): string | null {
     if (!a)
@@ -194,6 +169,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
 
   function clearAll(options: { clearPendingSelect?: boolean } = {}) {
     boundScopeKey.value = null
+    boundViewScope.value = null
     lists.value = []
     snapshotsByListId.value = new Map()
     snapshotRevisionByListId.value = new Map()
@@ -211,6 +187,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     snapshotRequestSeqByListId.clear()
     appliedSnapshotSeqByListId.clear()
     appliedMutationRevisionByListId.clear()
+    playedCompletionKeys.clear()
   }
 
   function currentSessionScope(): { key: string, uid: string, sessionId: string } | null {
@@ -226,6 +203,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     if (boundScopeKey.value && boundScopeKey.value !== scope.key)
       clearAll({ clearPendingSelect: true })
     boundScopeKey.value = scope.key
+    boundViewScope.value = scope.viewScope
     return scope
   }
 
@@ -312,28 +290,14 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     return normalizeGroupTags(raw)
   })
 
-  const currentViewMode = computed<TaskViewMode>(() => {
-    const id = activeSharedListId.value
-    if (!id)
-      return 'flat'
-    return viewModeByListId.value[id] ?? 'flat'
-  })
-
-  function getListViewMode(listId: string): TaskViewMode {
-    return viewModeByListId.value[listId] ?? 'flat'
-  }
+  const { sortMode, ignoreOrganizing, currentViewMode, getViewMode: getListViewMode, setViewMode: setCurrentViewMode } = useTaskViewPreferences(
+    () => boundViewScope.value ?? currentScope()?.viewScope ?? '',
+    () => activeSharedListId.value ?? '',
+    true,
+  )
 
   function setListViewMode(listId: string, mode: TaskViewMode) {
-    const next = { ...viewModeByListId.value, [listId]: mode }
-    viewModeByListId.value = next
-    persistViewModeMap(next)
-  }
-
-  function setCurrentViewMode(mode: TaskViewMode) {
-    const id = activeSharedListId.value
-    if (!id)
-      return
-    setListViewMode(id, mode)
+    setCurrentViewMode(mode, listId)
   }
 
   const activeTasks = computed(() => {
@@ -341,11 +305,12 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     if (!snap)
       return []
     const q = searchQuery.value.trim().toLowerCase()
-    return snap.tasks.filter((task) => {
+    const active = snap.tasks.filter((task) => {
       if (task.deletedAt || !task.value || task.value.status === 'completed')
         return false
       return matchesSharedTaskSearch(task, q) && matchesSelectedSharedTag(task)
     })
+    return sortActiveTasks(active, sortMode.value, ignoreOrganizing.value)
   })
 
   const completedTasks = computed(() => {
@@ -650,6 +615,20 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     }
   }
 
+  async function openSharedTask(listId: string, taskId: string): Promise<boolean> {
+    const scope = ensureScopeMatches()
+    if (!scope || !checkOnline())
+      return false
+    const snapshot = await refreshSnapshot(listId, { force: true }).catch(() => null)
+    if (!snapshot || currentScope()?.key !== scope.key || snapshot.list.id !== listId
+      || !snapshot.tasks.some(task => task.id === taskId && !task.deletedAt && task.value)) {
+      return false
+    }
+    todoStore.activeNav = { type: 'shared', listId }
+    selectedTaskId.value = taskId
+    return true
+  }
+
   async function selectSharedList(listId: string): Promise<void> {
     todoStore.activeNav = { type: 'shared', listId }
     await refreshSnapshot(listId).catch(() => null)
@@ -862,18 +841,18 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       expectedMembershipInstanceId?: string
       listRevision?: string
     },
-  ): void {
+  ): boolean {
     if (context?.expectedEpoch !== undefined && getListEpoch(listId) !== context.expectedEpoch)
-      return
+      return false
 
     const snap = snapshotsByListId.value.get(listId)
     if (!snap)
-      return
+      return false
     if (
       context?.expectedMembershipInstanceId
       && snap.list.membershipInstanceId !== context.expectedMembershipInstanceId
     ) {
-      return
+      return false
     }
     const minAllowedRevision = maxRevision(
       appliedMutationRevisionByListId.get(listId),
@@ -884,12 +863,12 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       && minAllowedRevision
       && parseRevisionBigInt(context.listRevision) < parseRevisionBigInt(minAllowedRevision)
     ) {
-      return
+      return false
     }
 
     const existing = snap.tasks.find(item => item.id === task.id)
-    if (existing && task.version < existing.version)
-      return
+    if (existing && (task.version < existing.version || existing.deletedAt !== null))
+      return false
 
     if (context?.listRevision) {
       const nextMutRev = maxRevision(appliedMutationRevisionByListId.get(listId), context.listRevision)
@@ -929,6 +908,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
           updatedAt: task.updatedAt,
         }
       : item))
+    return true
   }
 
   async function mutateTask(
@@ -971,6 +951,10 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     }
 
     const startEpoch = getListEpoch(listId)
+    const initiatedCompletion = input.value?.status === 'completed'
+      && snap?.tasks.some(item => item.id === input.taskId && item.version === input.expectedVersion && !item.deletedAt && item.value?.status !== 'completed') === true
+    if (initiatedCompletion)
+      unlockCompletionSound()
     const mutationId = input.mutationId ?? crypto.randomUUID()
     try {
       const result = await getClient().mutateTask(
@@ -995,7 +979,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       if (currentSummary && currentSummary.membershipInstanceId !== membershipInstanceId)
         return null
 
-      applyLocalTaskIntoSnapshot(listId, result.task, {
+      const applied = applyLocalTaskIntoSnapshot(listId, result.task, {
         expectedEpoch: startEpoch,
         expectedMembershipInstanceId: membershipInstanceId,
         listRevision: result.listRevision,
@@ -1008,6 +992,31 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
         conflictState.value = null
       }
 
+      if (
+        initiatedCompletion
+        && applied
+        && getListEpoch(listId) === startEpoch
+        && result.task.deletedAt === null
+        && result.task.value?.status === 'completed'
+      ) {
+        const completionKey = `${listId}:${input.taskId}:${result.task.version}`
+        if (!playedCompletionKeys.has(completionKey)) {
+          playedCompletionKeys.add(completionKey)
+          if (playedCompletionKeys.size > 200) {
+            const oldest = playedCompletionKeys.values().next().value
+            if (oldest !== undefined)
+              playedCompletionKeys.delete(oldest)
+          }
+          playCompletionSound(undefined, {
+            isCurrent: () => {
+              if (currentScope()?.key !== scope.key || getListEpoch(listId) !== startEpoch)
+                return false
+              const latestSummary = lists.value.find(l => l.id === listId)
+              return !latestSummary || latestSummary.membershipInstanceId === membershipInstanceId
+            },
+          })
+        }
+      }
       return result.task
     }
     catch (error) {
@@ -1211,6 +1220,8 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     uncategorizedCount,
     currentGroupTags,
     currentViewMode,
+    sortMode,
+    ignoreOrganizing,
     getListViewMode,
     setListViewMode,
     setCurrentViewMode,
@@ -1227,6 +1238,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     syncProfileIfNeeded,
     refreshInventory,
     refreshSnapshot,
+    openSharedTask,
     selectSharedList,
     createSharedList,
     updateSharedList,

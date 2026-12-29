@@ -1,5 +1,6 @@
 package `fun`.yunle.todo.ui
 
+import `fun`.yunle.todo.CompletionSound
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -97,6 +98,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -174,6 +177,7 @@ import `fun`.yunle.todo.widget.monitorPinWidgetOutcome
 import `fun`.yunle.todo.widget.openWidgetPermissionSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -197,6 +201,120 @@ sealed interface TodoFilter {
     data class SharedList(val listId: String) : TodoFilter
 }
 
+internal data class TaskDetailDismissResult(
+    val nextDetailEntry: TaskDetailEntry?,
+    val nextPendingWidgetReturnEntry: TaskDetailEntry?,
+    val nextPendingWidgetReturnAtMs: Long? = null,
+)
+
+internal fun resolveTaskDetailDismiss(
+    currentDetailEntry: TaskDetailEntry?,
+    currentPendingWidgetReturnEntry: TaskDetailEntry?,
+    activeEntry: TaskDetailEntry,
+    isSameSession: Boolean,
+    mode: TaskDetailDismissMode,
+    onReturnToWidget: () -> Boolean,
+    currentPendingWidgetReturnAtMs: Long? = null,
+    nowMs: Long = 0L,
+    dedupWindowMs: Long = 1500L,
+): TaskDetailDismissResult {
+    if (currentDetailEntry != activeEntry || !isSameSession) {
+        return TaskDetailDismissResult(
+            nextDetailEntry = currentDetailEntry,
+            nextPendingWidgetReturnEntry = currentPendingWidgetReturnEntry,
+            nextPendingWidgetReturnAtMs = currentPendingWidgetReturnAtMs,
+        )
+    }
+    return when (mode) {
+        TaskDetailDismissMode.STAY_IN_APP -> TaskDetailDismissResult(
+            nextDetailEntry = null,
+            nextPendingWidgetReturnEntry = null,
+            nextPendingWidgetReturnAtMs = null,
+        )
+        TaskDetailDismissMode.RETURN_TO_SOURCE -> {
+            if (activeEntry.fromWidget && currentPendingWidgetReturnEntry == activeEntry) {
+                val stalled = currentPendingWidgetReturnAtMs != null && nowMs - currentPendingWidgetReturnAtMs >= dedupWindowMs
+                if (stalled) {
+                    TaskDetailDismissResult(
+                        nextDetailEntry = null,
+                        nextPendingWidgetReturnEntry = null,
+                        nextPendingWidgetReturnAtMs = null,
+                    )
+                } else {
+                    TaskDetailDismissResult(
+                        nextDetailEntry = activeEntry,
+                        nextPendingWidgetReturnEntry = activeEntry,
+                        nextPendingWidgetReturnAtMs = currentPendingWidgetReturnAtMs ?: nowMs,
+                    )
+                }
+            } else {
+                if (activeEntry.fromWidget) {
+                    onReturnToWidget().let {}
+                }
+                TaskDetailDismissResult(
+                    nextDetailEntry = null,
+                    nextPendingWidgetReturnEntry = null,
+                    nextPendingWidgetReturnAtMs = null,
+                )
+            }
+        }
+        TaskDetailDismissMode.RETURN_TO_SOURCE_IMMEDIATE -> {
+            if (!activeEntry.fromWidget) {
+                TaskDetailDismissResult(
+                    nextDetailEntry = null,
+                    nextPendingWidgetReturnEntry = null,
+                    nextPendingWidgetReturnAtMs = null,
+                )
+            } else if (currentPendingWidgetReturnEntry == activeEntry) {
+                val stalled = currentPendingWidgetReturnAtMs != null && nowMs - currentPendingWidgetReturnAtMs >= dedupWindowMs
+                if (stalled) {
+                    TaskDetailDismissResult(
+                        nextDetailEntry = null,
+                        nextPendingWidgetReturnEntry = null,
+                        nextPendingWidgetReturnAtMs = null,
+                    )
+                } else {
+                    TaskDetailDismissResult(
+                        nextDetailEntry = activeEntry,
+                        nextPendingWidgetReturnEntry = activeEntry,
+                        nextPendingWidgetReturnAtMs = currentPendingWidgetReturnAtMs ?: nowMs,
+                    )
+                }
+            } else if (onReturnToWidget()) {
+                // Keep the sheet visible until ON_STOP so moveTaskToBack(true) transitions
+                // directly back to the launcher without flashing the underlying list.
+                TaskDetailDismissResult(
+                    nextDetailEntry = activeEntry,
+                    nextPendingWidgetReturnEntry = activeEntry,
+                    nextPendingWidgetReturnAtMs = nowMs,
+                )
+            } else {
+                TaskDetailDismissResult(
+                    nextDetailEntry = null,
+                    nextPendingWidgetReturnEntry = null,
+                    nextPendingWidgetReturnAtMs = null,
+                )
+            }
+        }
+    }
+}
+
+internal fun clearPendingWidgetReturn(
+    currentDetailEntry: TaskDetailEntry?,
+    pendingWidgetReturnEntry: TaskDetailEntry?,
+): TaskDetailDismissResult {
+    if (pendingWidgetReturnEntry == null) {
+        return TaskDetailDismissResult(
+            nextDetailEntry = currentDetailEntry,
+            nextPendingWidgetReturnEntry = null,
+        )
+    }
+    return TaskDetailDismissResult(
+        nextDetailEntry = if (currentDetailEntry == pendingWidgetReturnEntry) null else currentDetailEntry,
+        nextPendingWidgetReturnEntry = null,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TodoHomeScreen(
@@ -209,7 +327,7 @@ fun TodoHomeScreen(
     pendingGuestMigrationPrompt: StateFlow<GuestMigrationPrompt?>? = null,
     initialTask: TaskDetailEntry? = null,
     onConsumedInitialTask: () -> Unit = {},
-    onReturnToWidget: () -> Unit = {},
+    onReturnToWidget: () -> Boolean = { false },
     initialFilterKey: String? = null,
     onConsumedInitialFilter: () -> Unit = {},
     initialSharedInviteInput: String? = null,
@@ -285,23 +403,25 @@ fun TodoHomeScreen(
     var lastAppliedPartitionUid by rememberSaveable { mutableStateOf(snapshot.activeUid) }
     var isSearchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    var sortModeKey by rememberSaveable { mutableStateOf(TodoSortMode.DEFAULT.key) }
-    val sortMode = remember(sortModeKey) { TodoSortMode.fromKey(sortModeKey) }
-
     var showCompleted by rememberSaveable { mutableStateOf(false) }
     var tagFilter by remember { mutableStateOf<TodoTagHelper.TagFilter>(TodoTagHelper.TagFilter.All) }
     val selectedTag = tagFilter.selectedTagString
-    val viewModePrefs = remember(context) {
-        context.getSharedPreferences("yunle_todo_view_modes", Context.MODE_PRIVATE)
-    }
-    val viewModeStorageKey = "personal:$filterKey"
-    var viewMode by remember(viewModeStorageKey) {
-        mutableStateOf(TodoTagHelper.TaskViewMode.fromWire(viewModePrefs.getString(viewModeStorageKey, null)))
-    }
+    val taskView = rememberTaskViewState(snapshot.activeUid, "personal:$filterKey")
+    val sortMode = taskView.sort
+    val viewMode = taskView.group
     var detailEntry by rememberSaveable { mutableStateOf<TaskDetailEntry?>(null) }
+    var pendingWidgetReturnEntry by rememberSaveable { mutableStateOf<TaskDetailEntry?>(null) }
+    var pendingWidgetReturnAtMs by rememberSaveable { mutableStateOf<Long?>(null) }
+    fun openTaskDetail(entry: TaskDetailEntry) {
+        pendingWidgetReturnEntry = null
+        pendingWidgetReturnAtMs = null
+        detailEntry = entry
+    }
     fun switchFilter(key: String) {
         if (key != filterKey) {
             detailEntry = null
+            pendingWidgetReturnEntry = null
+            pendingWidgetReturnAtMs = null
             filterKey = key
         }
     }
@@ -443,6 +563,8 @@ fun TodoHomeScreen(
                 isAuthenticated = authSnapshot.status == AuthStatus.AUTHENTICATED,
             )
             detailEntry = null
+            pendingWidgetReturnEntry = null
+            pendingWidgetReturnAtMs = null
             pendingDeleteListId = null
             pendingDeleteOriginUid = null
             managingListId = null
@@ -478,20 +600,55 @@ fun TodoHomeScreen(
     var today by remember { mutableStateOf(LocalDate.now()) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                val nowDate = LocalDate.now()
-                if (nowDate != today) {
-                    today = nowDate
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    val nowDate = LocalDate.now()
+                    if (nowDate != today) {
+                        today = nowDate
+                    }
+                    if (pendingWidgetReturnEntry != null) {
+                        val cleared = clearPendingWidgetReturn(detailEntry, pendingWidgetReturnEntry)
+                        detailEntry = cleared.nextDetailEntry
+                        pendingWidgetReturnEntry = cleared.nextPendingWidgetReturnEntry
+                        pendingWidgetReturnAtMs = cleared.nextPendingWidgetReturnAtMs
+                    }
                 }
+                Lifecycle.Event.ON_START,
+                Lifecycle.Event.ON_STOP,
+                -> {
+                    if (pendingWidgetReturnEntry != null) {
+                        val cleared = clearPendingWidgetReturn(detailEntry, pendingWidgetReturnEntry)
+                        detailEntry = cleared.nextDetailEntry
+                        pendingWidgetReturnEntry = cleared.nextPendingWidgetReturnEntry
+                        pendingWidgetReturnAtMs = cleared.nextPendingWidgetReturnAtMs
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    LaunchedEffect(pendingWidgetReturnEntry) {
+        val pending = pendingWidgetReturnEntry ?: return@LaunchedEffect
+        // Conservative recovery net if Android accepts moveTaskToBack(true) and aborts without ON_STOP.
+        delay(2500L)
+        if (pendingWidgetReturnEntry == pending &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
+            val cleared = clearPendingWidgetReturn(detailEntry, pendingWidgetReturnEntry)
+            detailEntry = cleared.nextDetailEntry
+            pendingWidgetReturnEntry = cleared.nextPendingWidgetReturnEntry
+            pendingWidgetReturnAtMs = cleared.nextPendingWidgetReturnAtMs
+        }
+    }
+
     LaunchedEffect(initialTask, initialFilterKey) {
         if (!initialFilterKey.isNullOrBlank()) {
             pendingStartupSharedListId = null
+            pendingWidgetReturnEntry = null
+            pendingWidgetReturnAtMs = null
             detailEntry = null
             switchFilter(initialFilterKey)
             isShowingListsOverview = false
@@ -504,7 +661,7 @@ fun TodoHomeScreen(
             if (initialFilterKey.isNullOrBlank()) {
                 switchFilter("all")
             }
-            detailEntry = initialTask
+            openTaskDetail(initialTask)
             isShowingListsOverview = false
             onConsumedInitialTask()
         }
@@ -582,10 +739,11 @@ fun TodoHomeScreen(
         }
     }
 
-    val activeTasks = remember(filteredTasks, sortMode, today, myDayDisplayMode) {
+    val activeTasks = remember(filteredTasks, sortMode, taskView.ignoreOrganizing, today, myDayDisplayMode) {
         sortActiveTasks(
             tasks = filteredTasks.filter { !it.value.isCompleted },
             sortMode = sortMode,
+            ignoreOrganizing = taskView.ignoreOrganizing,
             today = today,
             myDayDisplayMode = myDayDisplayMode,
         )
@@ -881,16 +1039,14 @@ fun TodoHomeScreen(
                         onToggleGroupCollapsed = { groupId ->
                             repository.toggleListGroupCollapsed(groupId)
                         },
-                        onMoveGroup = { groupId, delta ->
-                            repository.moveListGroup(groupId, delta)
-                        },
+                        onMoveSidebarItem = repository::moveSidebarItem,
                         onReorderGroups = { orderedIds ->
                             repository.reorderListGroups(orderedIds)
                         },
                         onOpenSyncSheet = { showSyncSheet = true },
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
-                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
+                        onClickTask = { taskId -> openTaskDetail(TaskDetailEntry(taskId)) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -938,17 +1094,12 @@ fun TodoHomeScreen(
                         isSearching = isSearching,
                         isSearchOpen = isSearchOpen,
                         searchQuery = searchQuery,
-                        sortMode = sortMode,
+                        taskView = taskView,
                         availableTags = currentViewTags,
                         allWorkspaceTags = availableTags,
                         uncategorizedCount = uncategorizedCount,
                         tagFilter = tagFilter,
                         onChangeTagFilter = { tagFilter = it },
-                        viewMode = viewMode,
-                        onChangeViewMode = { next ->
-                            viewMode = next
-                            viewModePrefs.edit().putString(viewModeStorageKey, next.wireValue).apply()
-                        },
                         showCompleted = showCompleted,
                         reauthRequired = authSnapshot.status == AuthStatus.REAUTH_REQUIRED,
                         today = today,
@@ -969,7 +1120,6 @@ fun TodoHomeScreen(
                             }
                         },
                         onSearchQueryChange = { searchQuery = it },
-                        onSortModeChange = { sortModeKey = it.key },
                         onManageActiveList = { listId -> managingListId = listId },
                         onOpenAddExisting = { listId -> addExistingTargetListId = listId },
                         isMultiSelectMode = isMultiSelectMode,
@@ -1068,7 +1218,7 @@ fun TodoHomeScreen(
                             repository.deleteTask(task.id)
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
-                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
+                        onClickTask = { taskId -> openTaskDetail(TaskDetailEntry(taskId)) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1146,16 +1296,14 @@ fun TodoHomeScreen(
                         onToggleGroupCollapsed = { groupId ->
                             repository.toggleListGroupCollapsed(groupId)
                         },
-                        onMoveGroup = { groupId, delta ->
-                            repository.moveListGroup(groupId, delta)
-                        },
+                        onMoveSidebarItem = repository::moveSidebarItem,
                         onReorderGroups = { orderedIds ->
                             repository.reorderListGroups(orderedIds)
                         },
                         onOpenSyncSheet = { showSyncSheet = true },
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
-                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
+                        onClickTask = { taskId -> openTaskDetail(TaskDetailEntry(taskId)) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1196,17 +1344,12 @@ fun TodoHomeScreen(
                         isSearching = isSearching,
                         isSearchOpen = isSearchOpen,
                         searchQuery = searchQuery,
-                        sortMode = sortMode,
+                        taskView = taskView,
                         availableTags = currentViewTags,
                         allWorkspaceTags = availableTags,
                         uncategorizedCount = uncategorizedCount,
                         tagFilter = tagFilter,
                         onChangeTagFilter = { tagFilter = it },
-                        viewMode = viewMode,
-                        onChangeViewMode = { next ->
-                            viewMode = next
-                            viewModePrefs.edit().putString(viewModeStorageKey, next.wireValue).apply()
-                        },
                         showCompleted = showCompleted,
                         reauthRequired = authSnapshot.status == AuthStatus.REAUTH_REQUIRED,
                         today = today,
@@ -1227,7 +1370,6 @@ fun TodoHomeScreen(
                             }
                         },
                         onSearchQueryChange = { searchQuery = it },
-                        onSortModeChange = { sortModeKey = it.key },
                         onManageActiveList = { listId -> managingListId = listId },
                         onOpenAddExisting = { listId -> addExistingTargetListId = listId },
                         isMultiSelectMode = isMultiSelectMode,
@@ -1326,7 +1468,7 @@ fun TodoHomeScreen(
                             repository.deleteTask(task.id)
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
-                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
+                        onClickTask = { taskId -> openTaskDetail(TaskDetailEntry(taskId)) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1376,13 +1518,23 @@ fun TodoHomeScreen(
                 task = editingTask,
                 lists = snapshot.lists,
                 availableTags = availableTags,
-                onDismiss = { returnToSource ->
-                    if (detailEntry == entry && repository.activeUid == sheetUid) {
-                        detailEntry = null
-                        if (returnToSource && entry.fromWidget) onReturnToWidget()
-                    }
+                returnToSourceOnBack = entry.fromWidget,
+                onDismiss = { mode ->
+                    val next = resolveTaskDetailDismiss(
+                        currentDetailEntry = detailEntry,
+                        currentPendingWidgetReturnEntry = pendingWidgetReturnEntry,
+                        activeEntry = entry,
+                        isSameSession = repository.activeUid == sheetUid,
+                        mode = mode,
+                        onReturnToWidget = onReturnToWidget,
+                        currentPendingWidgetReturnAtMs = pendingWidgetReturnAtMs,
+                        nowMs = android.os.SystemClock.elapsedRealtime(),
+                    )
+                    detailEntry = next.nextDetailEntry
+                    pendingWidgetReturnEntry = next.nextPendingWidgetReturnEntry
+                    pendingWidgetReturnAtMs = next.nextPendingWidgetReturnAtMs
                 },
-                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
+                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, reminders, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
                     if (repository.activeUid != sheetUid) {
                         "账号会话已切换，已取消保存"
                     } else {
@@ -1395,6 +1547,7 @@ fun TodoHomeScreen(
                             dueDateKey = dueDateKey,
                             reminderDateTime = reminderDateTime,
                             isReminderOn = isReminderOn,
+                            reminders = reminders,
                             recurrence = recurrence,
                             myDayDate = myDayDate,
                             tags = tags,
@@ -1414,6 +1567,8 @@ fun TodoHomeScreen(
                         repository.deleteTask(editingTask.id)
                     }
                     detailEntry = null
+                    pendingWidgetReturnEntry = null
+                    pendingWidgetReturnAtMs = null
                 },
                 attachmentManager = attachmentManager,
                 canUploadAttachments = canUploadAttachments,
@@ -2024,14 +2179,12 @@ private fun TaskListPane(
     isSearching: Boolean,
     isSearchOpen: Boolean,
     searchQuery: String,
-    sortMode: TodoSortMode,
+    taskView: TaskViewState,
     availableTags: List<Pair<String, Int>> = emptyList(),
     allWorkspaceTags: List<String> = emptyList(),
     uncategorizedCount: Int = 0,
     tagFilter: TodoTagHelper.TagFilter = TodoTagHelper.TagFilter.All,
     onChangeTagFilter: (TodoTagHelper.TagFilter) -> Unit = {},
-    viewMode: TodoTagHelper.TaskViewMode = TodoTagHelper.TaskViewMode.FLAT,
-    onChangeViewMode: (TodoTagHelper.TaskViewMode) -> Unit = {},
     showCompleted: Boolean,
     reauthRequired: Boolean,
     today: LocalDate,
@@ -2045,7 +2198,6 @@ private fun TaskListPane(
     onNavigateBack: () -> Unit,
     onToggleSearch: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
-    onSortModeChange: (TodoSortMode) -> Unit,
     onManageActiveList: (String) -> Unit,
     onOpenAddExisting: (String) -> Unit = {},
     isMultiSelectMode: Boolean = false,
@@ -2075,7 +2227,8 @@ private fun TaskListPane(
     onOpenSmartAdd: (String, () -> Unit, String?) -> Unit = { _, _, _ -> },
 ) {
     val selectedTag = tagFilter.selectedTagString
-    var showSortMenu by remember { mutableStateOf(false) }
+    val sortMode = taskView.sort
+    val viewMode = taskView.group
     var showMyDayModeMenu by remember { mutableStateOf(false) }
     var showOverdueBatchMenu by remember { mutableStateOf(false) }
     var showTodayOverdueBatchMenu by remember { mutableStateOf(false) }
@@ -2256,7 +2409,7 @@ private fun TaskListPane(
                                 modifier = Modifier.testTag("android_myday_strategy_button"),
                             ) {
                                 Icon(
-                                    painter = painterResource(R.drawable.ic_sort),
+                                    painter = painterResource(R.drawable.ic_tune),
                                     contentDescription = "切换我的一天展示规则",
                                     tint = if (myDayDisplayMode != MyDayDisplayMode.INCLUDE_OVERDUE) {
                                         MaterialTheme.colorScheme.primary
@@ -2295,19 +2448,6 @@ private fun TaskListPane(
                             }
                         }
                     }
-                    if (activeFilter !is TodoFilter.Planned) {
-                        TextButton(onClick = {
-                            onChangeViewMode(
-                                if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG) {
-                                    TodoTagHelper.TaskViewMode.FLAT
-                                } else {
-                                    TodoTagHelper.TaskViewMode.BY_TAG
-                                },
-                            )
-                        }) {
-                            Text(if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG) "平铺" else "分组")
-                        }
-                    }
                     if (reauthRequired) {
                         IconButton(onClick = onOpenSyncSheet) {
                             Icon(
@@ -2331,56 +2471,7 @@ private fun TaskListPane(
                         )
                     }
                     if (!isMultiSelectMode) {
-                        Box {
-                            IconButton(onClick = { showSortMenu = true }) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_sort),
-                                    contentDescription = "排序方式",
-                                    tint = if (sortMode != TodoSortMode.DEFAULT) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = showSortMenu,
-                                onDismissRequest = { showSortMenu = false },
-                            ) {
-                                TodoSortMode.entries.forEach { mode ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = mode.label,
-                                                fontWeight = if (mode == sortMode) FontWeight.SemiBold else FontWeight.Normal,
-                                                color = if (mode == sortMode) {
-                                                    MaterialTheme.colorScheme.primary
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurface
-                                                },
-                                            )
-                                        },
-                                        trailingIcon = if (mode == sortMode) {
-                                            {
-                                                Icon(
-                                                    painter = painterResource(R.drawable.ic_check),
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(16.dp),
-                                                )
-                                            }
-                                        } else {
-                                            null
-                                        },
-                                        onClick = {
-                                            onSortModeChange(mode)
-                                            showSortMenu = false
-                                        },
-                                    )
-                                }
-                            }
-                        }
+                        TaskViewMenu(taskView, planned = activeFilter is TodoFilter.Planned)
                     }
                     if (activeTasks.isNotEmpty() || (showCompleted && completedTasks.isNotEmpty())) {
                         IconButton(
@@ -3029,12 +3120,18 @@ internal fun TaskRowCard(
     val safeLinkCount = remember(task.id, task.version) { task.value.safeLinkedResources.size }
     val attachmentCount = task.value.attachments.size
     val taskTags = remember(task.id, task.version) { TodoTagHelper.readTaskTags(task.value.tags) }
-    val reminderLabel = remember(task.value.isReminderOn, task.value.reminderDateTime, today) {
-        if (task.value.isReminderOn) {
-            TodoDateUtils.formatReminderDisplay(task.value.reminderDateTime)
-        } else {
-            null
-        }
+    val reminderLabel = remember(
+        task.value.isReminderOn,
+        task.value.reminderDateTime,
+        task.value.additionalReminders,
+        task.value.dueDateKey,
+        dueDisplay,
+        today,
+    ) {
+        TodoDateUtils.formatTaskRemindersDisplay(
+            task = task.value,
+            omitDateMatchingDueKey = if (dueDisplay != null) task.value.dueDateKey else null,
+        )
     }
     val recurrenceLabel = task.value.recurrence?.displayLabel
 
@@ -4618,6 +4715,22 @@ private fun SyncInfoSheet(
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            val sound = remember(context) { CompletionSound(context) }
+            var soundEnabled by remember(sound) { mutableStateOf(sound.enabled) }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("完成待办提示音", modifier = Modifier.weight(1f))
+                androidx.compose.material3.Switch(
+                    checked = soundEnabled,
+                    onCheckedChange = {
+                        sound.enabled = it
+                        soundEnabled = it
+                    },
+                    modifier = Modifier
+                        .semantics { contentDescription = "完成待办提示音" }
+                        .testTag("settings_completion_sound"),
+                )
+            }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(

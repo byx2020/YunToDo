@@ -3,9 +3,8 @@ import type { TodoTaskItem } from './store'
 import { computed } from 'vue'
 import {
   extractDueDateInput,
-  formatReminderDisplay,
+  formatTaskRemindersDisplay,
   getRecurrenceLabel,
-  isReminderActive,
   readTaskValueTags,
 } from '@/features/sync'
 import { formatDueDateMeta } from './date-utils'
@@ -70,14 +69,6 @@ const isVisuallyCompleted = computed(() => isCompleted.value || props.lingeringC
 const isImportant = computed(() => props.task.value.importance === 'high')
 const inMyDay = computed(() => props.showMyDayBadge && isTaskInMyDay(props.task.value, props.todayKey))
 
-const reminderDisplay = computed(() => {
-  if (!isReminderActive(props.task.value))
-    return null
-  return formatReminderDisplay(props.task.value.reminderDateTime, props.todayKey, props.nowMs)
-})
-
-const recurrenceLabel = computed(() => getRecurrenceLabel(props.task.value.recurrence))
-
 const dueDate = computed(() => extractDueDateInput(props.task.value))
 const dueMeta = computed(() => {
   if (!dueDate.value)
@@ -101,6 +92,14 @@ const dueTextClass = computed(() => {
 })
 
 const visibleDueMeta = computed(() => (props.showDueBadge ? dueMeta.value : null))
+
+const reminderDisplay = computed(() => {
+  return formatTaskRemindersDisplay(props.task.value, props.todayKey, props.nowMs, {
+    omitDateMatchingDueKey: visibleDueMeta.value ? dueDate.value : null,
+  })
+})
+
+const recurrenceLabel = computed(() => getRecurrenceLabel(props.task.value.recurrence))
 
 const secondaryStatusLabel = computed(() => {
   const status = props.task.value.status

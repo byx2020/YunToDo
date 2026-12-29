@@ -8,7 +8,6 @@ struct TodoRootView: View {
 
     @State private var activeRoute: WorkspaceRoute
     @State private var routeUid: String
-    @State private var sortMode: TodoSortMode = .default
     @State private var compactPath: [WorkspaceRoute]
     @State private var pendingStartupSharedListId: String?
     @State private var suppressNextRouteSaveKey: String? = nil
@@ -82,6 +81,20 @@ struct TodoRootView: View {
             }
         } message: {
             Text(container.pendingGuestMigrationPrompt?.alertMessage ?? "")
+        }
+        .alert("无法打开共享待办", isPresented: Binding(
+            get: { container.sharedLinkError != nil },
+            set: { if !$0 { container.sharedLinkError = nil } }
+        )) {
+            Button("确定", role: .cancel) { container.sharedLinkError = nil }
+        } message: {
+            Text(container.sharedLinkError ?? "")
+        }
+        .onChange(of: container.pendingSharedTaskLink, initial: true) { _, link in
+            guard let link else { return }
+            pendingStartupSharedListId = nil
+            selectedTaskForDetail = nil
+            selectRoute(.shared(link.listId))
         }
         .onChange(of: container.pendingDeepLinkTaskId, initial: true) { _, newTaskId in
             guard let newTaskId else { return }
@@ -283,7 +296,7 @@ struct TodoRootView: View {
                     guard repo.activeUid == sheetUid else { return false }
                     return await container.deleteTaskAttachment(taskId: taskId, attachmentId: attachmentId)
                 },
-                onSave: { taskId, title, completed, important, listId, dueDateKey, noteText, reminderDateTime, isReminderOn, recurrence, myDayDate, checklistItems, checklistChanges, tags in
+                onSave: { taskId, title, completed, important, listId, dueDateKey, noteText, reminderDateTime, isReminderOn, reminders, recurrence, myDayDate, checklistItems, checklistChanges, tags in
                     guard repo.activeUid == sheetUid else {
                         return "账号已切换，已取消保存以免写入错误账号"
                     }
@@ -297,6 +310,7 @@ struct TodoRootView: View {
                         noteText: noteText,
                         reminderDateTime: reminderDateTime,
                         isReminderOn: isReminderOn,
+                        reminders: reminders,
                         recurrence: recurrence,
                         myDayDate: myDayDate,
                         tags: tags,
@@ -310,6 +324,7 @@ struct TodoRootView: View {
                     }
                     if case .set = dueDateKey { offerCalendar(saved) }
                     if case .set = reminderDateTime { offerCalendar(saved) }
+                    if case .set = reminders { offerCalendar(saved) }
                     return nil
                 },
                 onDelete: { taskId in
@@ -401,7 +416,7 @@ struct TodoRootView: View {
         )) {
             let sheetUid = repo.activeUid
             let defaultListId: String? = if case let .personal(.customList(id)) = activeRoute { id } else { nil }
-            QuickAddSheet(container: container, lists: snapshot.lists, defaultListId: defaultListId) { title, listId, important, dueDateKey, myDayDate, noteText in
+            QuickAddSheet(container: container, lists: snapshot.quickAddLists, defaultListId: defaultListId) { title, listId, important, dueDateKey, myDayDate, noteText in
                 guard repo.activeUid == sheetUid else {
                     return "账号已切换，请重新添加待办"
                 }
@@ -708,8 +723,8 @@ struct TodoRootView: View {
             onToggleGroupCollapsed: { groupId in
                 repo.toggleListGroupCollapsed(groupId: groupId)
             },
-            onMoveGroup: { groupId, direction in
-                repo.moveListGroup(groupId: groupId, direction: direction)
+            onMoveSidebarItem: { drag, groupId, next in
+                drag.move(to: groupId, before: next, repository: repo)
             },
             onReorderGroups: { orderedIds in
                 repo.reorderListGroups(orderedIds: orderedIds)
@@ -775,7 +790,6 @@ struct TodoRootView: View {
             snapshot: repo.snapshot,
             syncState: repo.syncState,
             authSnapshot: container.authSnapshot,
-            sortMode: $sortMode,
             showSidebarTrigger: showSidebarTrigger,
             onOpenOverview: {
                 compactPath = []
@@ -905,15 +919,10 @@ struct TodoRootView: View {
     private func toggleCompleteWithUndo(_ task: TodoTaskItem) -> TaskCompletionOutcome? {
         let uid = container.repository.activeUid
         let prevStatus = task.value.status
-        let willComplete = !task.value.isCompleted
-        if willComplete {
-            TodoFeedbackEngine.shared.playTaskCompleted()
-        } else {
-            TodoFeedbackEngine.shared.playTaskUncompleted()
-        }
         guard let outcome = container.repository.toggleTaskCompletedWithOutcome(taskId: task.id) else {
             return nil
         }
+        if !outcome.task.value.isCompleted { TodoFeedbackEngine.shared.playTaskUncompleted() }
         let msg = outcome.task.value.isCompleted ? "已完成「\(task.value.title)」" : "已恢复未完成"
         showUndo(
             UndoBannerPayload(

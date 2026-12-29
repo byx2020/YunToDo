@@ -12,6 +12,8 @@ import type {
 import type { TodoUsageSummary } from '../entitlements/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type { SharedListStore } from '../shared/types.js'
+import type { SimulationStatus } from '../simulation-control.js'
+import type { SimulationAttachment, SimulationStore } from '../todo-simulation.js'
 import type {
   MicrosoftIntegrationStore,
   StoredMicrosoftConnection,
@@ -76,6 +78,8 @@ export interface CreatePostgresTodoStoreOptions {
 }
 
 const OPERATION_SQL = {
+  patch_receipt: 'select todo_sync.patch_receipt($1::uuid, $2::text, $3::uuid, $4::uuid) as result',
+  control_simulation: 'select todo_sync.control_simulation($1::boolean, $2::jsonb) as result',
   todo_sync_pull: 'select todo_sync.todo_sync_pull($1::bigint, $2::integer) as result',
   todo_sync_apply: 'select todo_sync.todo_sync_apply($1::uuid, $2::uuid, $3::text, $4::integer, $5::jsonb) as result',
   todo_sync_export: 'select todo_sync.todo_sync_export() as result',
@@ -85,6 +89,8 @@ const OPERATION_SQL = {
 } as const
 
 interface TodoOperations {
+  patch_receipt: [mutation: string, hash: string, list: string | null, membership: string | null]
+  control_simulation: [purge: boolean, objects: string | null]
   todo_sync_pull: [cursor: string, limit: number]
   todo_sync_apply: [mutationId: string, id: string, kind: 'list' | 'task', version: number, value: unknown]
   todo_sync_export: []
@@ -207,7 +213,7 @@ const ISSUER_BINDING_RECORD_ID = '00000000-0000-0000-0000-000000000001'
  */
 export function createPostgresTodoStore(
   options: CreatePostgresTodoStoreOptions,
-): TodoStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore & SharedListStore & { close: () => Promise<void> } {
+): TodoStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore & SharedListStore & SimulationStore & { close: () => Promise<void> } {
   const pool: PgPoolLike | undefined = options.pool ?? (
     options.connectionString
       ? new Pool(buildPgPoolConfig(options.connectionString, options.sslCa))
@@ -223,6 +229,7 @@ export function createPostgresTodoStore(
     operation: T,
     args: TodoOperations[T],
     txOptions?: {
+      patchHash?: string
       webListGroupMode?: 'remove' | 'preserve'
       maxTasks?: number | null
     },
@@ -236,6 +243,8 @@ export function createPostgresTodoStore(
       try {
         await client.query('begin')
         await client.query('select set_config(\'yunlefun.todo_user\', $1, true)', [uid])
+        if (txOptions?.patchHash)
+          await client.query('select set_config(\'yunlefun.todo_patch_hash\', $1, true)', [txOptions.patchHash])
         if (txOptions?.webListGroupMode)
           await client.query('select set_config(\'yunlefun.web_list_group_mode\', $1, true)', [txOptions.webListGroupMode])
         if (txOptions?.maxTasks !== undefined && txOptions.maxTasks !== null) {
@@ -271,6 +280,17 @@ export function createPostgresTodoStore(
 
   return {
     ...sharedStore,
+    async controlSimulation(uid, objects) {
+      const result = await runForUser(uid, 'control_simulation', [
+        objects !== undefined,
+        objects
+          ? JSON.stringify(objects)
+          : null,
+      ])
+      if (!['ready', 'blocked', 'purged'].includes(String(result.state)))
+        throw new StoreUnavailableError('模拟账号清理结果无效')
+      return result as unknown as SimulationStatus & { objects?: SimulationAttachment[] }
+    },
     dialect: 'postgres',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
       const result = await runForUser(uid, 'todo_sync_pull', [
@@ -294,6 +314,15 @@ export function createPostgresTodoStore(
       }
     },
 
+    async readPatchReceipt(uid, mutationId, hash, shared) {
+      return runForUser(uid, 'patch_receipt', [
+        mutationId,
+        hash,
+        shared?.listId ?? null,
+        shared?.membershipInstanceId ?? null,
+      ])
+    },
+
     async applyMutation(
       uid: string,
       mutation: ValidatedMutationInput,
@@ -313,6 +342,7 @@ export function createPostgresTodoStore(
             : mutation.value,
         ],
         {
+          patchHash: mutation.patchHash,
           webListGroupMode: mutation.webListGroupMode,
           maxTasks: options?.maxTasks,
         },
@@ -344,6 +374,7 @@ export function createPostgresTodoStore(
       return {
         status: 'ok',
         record: result.record as unknown as TodoRecord,
+        replayed: result.replayed === true,
       }
     },
 
@@ -366,13 +397,16 @@ export function createPostgresTodoStore(
       options?: TodoMutationStoreOptions,
     ): Promise<TodoImportResult> {
       const batchJson = JSON.stringify(
-        items.map(({ id, mutationId, kind, value, rawValue, createdAt, updatedAt }) => ({
+        items.map(({ id, mutationId, kind, value, rawValue, createdAt, updatedAt, lastActivityAt }) => ({
           id,
           mutationId,
           kind,
           value: rawValue ?? value,
           ...(createdAt !== undefined
             ? { createdAt }
+            : {}),
+          ...(lastActivityAt
+            ? { lastActivityAt }
             : {}),
           ...(updatedAt !== undefined
             ? { updatedAt }
@@ -1118,10 +1152,11 @@ export function createPostgresTodoStore(
           version: number
           value: Record<string, unknown> | null
           created_at: string | Date | null
+          last_activity_at: string | Date | null
           updated_at: string | Date
           deleted_at: string | Date | null
         }>(
-          `select id::text as id, kind, version, value, created_at, updated_at, deleted_at
+          `select id::text as id, kind, version, value, created_at, updated_at, last_activity_at, deleted_at
            from todo_sync.records where owner_uid = $1 and id = $2::uuid`,
           [uid, taskId],
         )
@@ -1139,6 +1174,7 @@ export function createPostgresTodoStore(
               version: Number(taskRow.version),
               value: taskRow.value as TodoRecord['value'],
               createdAt: toIsoStringOrNull(taskRow.created_at),
+              lastActivityAt: toIsoStringOrNull(taskRow.last_activity_at ?? taskRow.updated_at) ?? nowIso,
               updatedAt: toIsoStringOrNull(taskRow.updated_at) ?? nowIso,
               deletedAt: null,
             },
@@ -1205,6 +1241,7 @@ export function createPostgresTodoStore(
           version: number
           value: Record<string, unknown> | null
           created_at: string | Date | null
+          last_activity_at: string | Date | null
           updated_at: string | Date
           deleted_at: string | Date | null
         }>(
@@ -1212,11 +1249,11 @@ export function createPostgresTodoStore(
             ? `update todo_sync.records
                set version = version + 1, change_seq = $3::bigint, value = $4::jsonb
                where owner_uid = $1 and id = $2::uuid and deleted_at is null
-               returning id::text as id, kind, version, value, created_at, updated_at, deleted_at`
+               returning id::text as id, kind, version, value, created_at, updated_at, last_activity_at, deleted_at`
             : `update todo_sync.records
                set version = version + 1, change_seq = $3::bigint, value = $4::jsonb, updated_at = $5::timestamptz
                where owner_uid = $1 and id = $2::uuid and deleted_at is null
-               returning id::text as id, kind, version, value, created_at, updated_at, deleted_at`,
+               returning id::text as id, kind, version, value, created_at, updated_at, last_activity_at, deleted_at`,
           options?.preserveTaskUpdatedAt
             ? [
                 uid,
@@ -1242,6 +1279,7 @@ export function createPostgresTodoStore(
             version: Number(nextTask.version),
             value: nextTask.value as TodoRecord['value'],
             createdAt: toIsoStringOrNull(nextTask.created_at),
+            lastActivityAt: toIsoStringOrNull(nextTask.last_activity_at ?? nextTask.updated_at) ?? nowIso,
             updatedAt: toIsoStringOrNull(nextTask.updated_at) ?? nowIso,
             deletedAt: null,
           },
@@ -1277,10 +1315,11 @@ export function createPostgresTodoStore(
           version: number
           value: Record<string, unknown> | null
           created_at: string | Date | null
+          last_activity_at: string | Date | null
           updated_at: string | Date
           deleted_at: string | Date | null
         }>(
-          `select id::text as id, kind, version, value, created_at, updated_at, deleted_at
+          `select id::text as id, kind, version, value, created_at, updated_at, last_activity_at, deleted_at
            from todo_sync.records where owner_uid = $1 and id = $2::uuid`,
           [uid, taskId],
         )
@@ -1299,6 +1338,7 @@ export function createPostgresTodoStore(
               version: Number(taskRow.version),
               value: taskRow.value as TodoRecord['value'],
               createdAt: toIsoStringOrNull(taskRow.created_at),
+              lastActivityAt: toIsoStringOrNull(taskRow.last_activity_at ?? taskRow.updated_at) ?? nowIso,
               updatedAt: toIsoStringOrNull(taskRow.updated_at) ?? nowIso,
               deletedAt: null,
             },
@@ -1341,7 +1381,7 @@ export function createPostgresTodoStore(
             `update todo_sync.records
              set version = version + 1, change_seq = $3::bigint, value = $4::jsonb, updated_at = $5::timestamptz
              where owner_uid = $1 and id = $2::uuid and deleted_at is null
-             returning id::text as id, kind, version, value, created_at, updated_at, deleted_at`,
+             returning id::text as id, kind, version, value, created_at, updated_at, last_activity_at, deleted_at`,
             [
               uid,
               taskId,
@@ -1361,6 +1401,7 @@ export function createPostgresTodoStore(
             version: Number(nextTask.version),
             value: nextTask.value as TodoRecord['value'],
             createdAt: toIsoStringOrNull(nextTask.created_at),
+            lastActivityAt: toIsoStringOrNull(nextTask.last_activity_at ?? nextTask.updated_at) ?? nowIso,
             updatedAt: toIsoStringOrNull(nextTask.updated_at) ?? nowIso,
             deletedAt: null,
           },

@@ -25,6 +25,7 @@ import { createBotDelegationRoutes } from './integrations/bot-delegation-routes.
 import { createIntegrationDispatcher } from './integrations/dispatcher.js'
 import { createMicrosoftTodoRoutes } from './integrations/microsoft-todo-routes.js'
 import { createIntegrationRoutes } from './integrations/routes.js'
+import { createTodoMcpRoutes } from './mcp/todo-mcp.js'
 import { buildOpenApiSpec, renderScalarDocsHtml, SCALAR_SCRIPT_URL } from './openapi.js'
 import { createSharedRoutes } from './shared/routes.js'
 import { isLoopbackOrigin } from './shared/validation.js'
@@ -47,6 +48,7 @@ export interface CreateServerAppOptions {
   integrationProviders?: Array<IntegrationProvider<any>>
   integrationDebounceMs?: number
   sseHeartbeatMs?: number
+  shutdownSignal?: AbortSignal
   dotApiBaseUrl?: string
   callbackSyncTimeoutMs?: number
 }
@@ -113,12 +115,19 @@ function buildCorsMiddleware(allowedOrigins: string[]) {
       'DELETE',
       'OPTIONS',
     ],
-    allowHeaders: ['Authorization', 'Content-Type', 'If-None-Match'],
+    allowHeaders: [
+      'Authorization',
+      'Content-Type',
+      'If-None-Match',
+      'MCP-Protocol-Version',
+      'Mcp-Session-Id',
+    ],
     exposeHeaders: [
       'Yunle-Todo-Subject',
       'Content-Disposition',
       'Retry-After',
       'ETag',
+      'WWW-Authenticate',
     ],
     maxAge: 86_400,
     credentials: false,
@@ -142,6 +151,24 @@ function toValidHttpOrigin(raw: string | undefined): string | null {
   catch {
     return null
   }
+}
+
+export function resolveAttachmentClient(options: Pick<CreateServerAppOptions, 'config' | 'cosClient' | 'fetchImpl' | 'now'>) {
+  const { config } = options
+  return options.cosClient ?? (
+    config.attachmentsEnabled
+      ? createCosAttachmentClient({
+          bucket: config.attachmentCosBucket,
+          region: config.attachmentCosRegion,
+          secretId: config.attachmentCosSecretId,
+          secretKey: config.attachmentCosSecretKey,
+          sessionToken: config.attachmentCosSessionToken || undefined,
+          publicHost: config.attachmentCosPublicHost || undefined,
+          fetchImpl: options.fetchImpl,
+          now: options.now,
+        })
+      : undefined
+  )
 }
 
 /**
@@ -236,8 +263,63 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     await next()
     applyBaselineApiHeaders(c)
   })
+  app.use('/.well-known/*', corsMiddleware)
   app.use('/api/auth/oauth2/token', corsMiddleware)
   app.use('/api/auth/oauth2/userinfo', corsMiddleware)
+
+  const selfHostedIssuer = `${config.authOrigin.replace(/\/+$/, '')}/api/auth`
+  const protectedResourceMetadata = () => ({
+    resource: config.todoResource,
+    authorization_servers: [
+      config.authMode === 'external'
+        ? config.externalAuthIssuer
+        : selfHostedIssuer,
+    ],
+    scopes_supported: ['todos:read', 'todos:write'],
+    bearer_methods_supported: ['header'],
+  })
+  const resourceUrl = URL.canParse(config.todoResource)
+    ? new URL(config.todoResource)
+    : null
+  const metadataBase = '/.well-known/oauth-protected-resource'
+  const metadataPath = metadataBase + (resourceUrl?.pathname === '/'
+    ? ''
+    : resourceUrl?.pathname ?? '')
+  const resourceMetadataUrl = resourceUrl && ['https:', 'http:'].includes(resourceUrl.protocol)
+    ? resourceUrl.origin + metadataPath
+    : undefined
+  app.get(metadataBase, serveResource)
+  app.get(`${metadataBase}/*`, serveResource)
+  function serveResource(c: Context) {
+    if (!resourceMetadataUrl || c.req.path !== metadataPath)
+      return c.notFound()
+    c.header('Cache-Control', 'public, max-age=300')
+    applyBaselineApiHeaders(c)
+    return c.json(protectedResourceMetadata(), 200)
+  }
+  if (config.authMode === 'self-hosted') {
+    app.get('/.well-known/oauth-authorization-server/api/auth', (c) => {
+      c.header('Cache-Control', 'public, max-age=300')
+      applyBaselineApiHeaders(c)
+      return c.json({
+        issuer: selfHostedIssuer,
+        authorization_endpoint: `${selfHostedIssuer}/oauth2/authorize`,
+        token_endpoint: `${selfHostedIssuer}/oauth2/token`,
+        userinfo_endpoint: `${selfHostedIssuer}/oauth2/userinfo`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        code_challenge_methods_supported: ['S256'],
+        scopes_supported: [
+          'openid',
+          'profile',
+          'offline_access',
+          'todos:read',
+          'todos:write',
+        ],
+        token_endpoint_auth_methods_supported: ['none'],
+      }, 200)
+    })
+  }
 
   const rawStatusMembership = new Map<string, boolean | undefined>()
   let entitlementResolverRef: EntitlementResolver | undefined
@@ -323,20 +405,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   }
 
   const eventHub = createTodoEventHub()
-  const resolvedCosClient = options.cosClient ?? (
-    config.attachmentsEnabled
-      ? createCosAttachmentClient({
-          bucket: config.attachmentCosBucket,
-          region: config.attachmentCosRegion,
-          secretId: config.attachmentCosSecretId,
-          secretKey: config.attachmentCosSecretKey,
-          sessionToken: config.attachmentCosSessionToken || undefined,
-          publicHost: config.attachmentCosPublicHost || undefined,
-          fetchImpl: options.fetchImpl,
-          now: options.now,
-        })
-      : undefined
-  )
+  const resolvedCosClient = resolveAttachmentClient(options)
 
   let resolvedQuotaResolver: AttachmentQuotaResolver
   const resolvedEntitlementResolver: EntitlementResolver = options.entitlementResolver ?? createEntitlementResolver({
@@ -457,6 +526,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     webClientIds: config.webClientIds,
     eventHub,
     sseHeartbeatMs: options.sseHeartbeatMs,
+    shutdownSignal: options.shutdownSignal,
     entitlementResolver: resolvedEntitlementResolver,
     onTodosChanged: integrationDispatcher
       ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)
@@ -508,18 +578,55 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   })
   app.route('/v1/todos', attachmentRoutes)
 
+  const sharedLimits = {
+    maxOwnedLists: config.sharedListsMaxOwned,
+    maxJoinedLists: config.sharedListsMaxJoined,
+    maxMembersPerList: config.sharedListsMaxMembersPerList,
+    maxTasksPerList: config.sharedListsMaxTasksPerList,
+    maxActiveInvitesPerList: config.sharedListsMaxActiveInvitesPerList,
+  }
+
+  const mcpDiscoveryOrigin = (() => {
+    if (config.publicOriginExplicit || config.authMode !== 'external')
+      return config.publicOrigin
+    try {
+      return new URL(config.todoResource).origin
+    }
+    catch {
+      return config.publicOrigin
+    }
+  })()
+
+  const todoMcpRoutes = createTodoMcpRoutes({
+    store,
+    sharedStore: isSharedListStore(store)
+      ? store
+      : undefined,
+    sharedLimits,
+    authVerifier,
+    allowedOrigins: [
+      ...new Set([
+        ...config.corsOrigins,
+        config.publicOrigin,
+        mcpDiscoveryOrigin,
+      ]),
+    ],
+    resourceMetadataUrl,
+    entitlementResolver: resolvedEntitlementResolver,
+    eventHub,
+    onTodosChanged: integrationDispatcher
+      ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)
+      : undefined,
+    now: options.now,
+  })
+  app.route('/v1/todo/mcp', todoMcpRoutes)
+
   if (isSharedListStore(store)) {
     const sharedRoutes = createSharedRoutes({
       store,
       authVerifier,
       authStore: store,
-      limits: {
-        maxOwnedLists: config.sharedListsMaxOwned,
-        maxJoinedLists: config.sharedListsMaxJoined,
-        maxMembersPerList: config.sharedListsMaxMembersPerList,
-        maxTasksPerList: config.sharedListsMaxTasksPerList,
-        maxActiveInvitesPerList: config.sharedListsMaxActiveInvitesPerList,
-      },
+      limits: sharedLimits,
       eventHub,
       allowLoopbackAvatarHttp: isLoopbackOrigin(config.publicOrigin) || isLoopbackOrigin(config.externalAuthIssuer),
       now: options.now,

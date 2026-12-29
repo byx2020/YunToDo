@@ -29,6 +29,40 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ChimePlaysOnlyForSuccessfulActiveCompletions()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(TodoPartitionKey.Guest());
+        var prefs = new StartupViewPreferencesStore(Path.Combine(_tempDir, "feedback.json"));
+        var plays = 0;
+        var feedback = new CompletionFeedback(prefs, () => plays++);
+        var vm = new TodoWorkspaceViewModel(repo, () => null, playCompletionSound: feedback.Play);
+        var id = await repo.CreateTaskAsync("提示音");
+        await vm.ToggleTaskCompletedAsync(id);
+        Assert.Equal(1, plays);
+        Assert.False(await vm.MarkTaskCompletedAsync(id));
+        await vm.ToggleTaskCompletedAsync(id);
+        await vm.ToggleTaskCompletedAsync("missing");
+        Assert.Equal(1, plays);
+
+        await Task.WhenAll(vm.MarkTaskCompletedAsync(id), vm.MarkTaskCompletedAsync(id));
+        Assert.Equal(2, plays);
+        await vm.BatchSetTasksCompletedAsync([id], false);
+        prefs.Save(new StartupViewPreferencesData { CompletionSoundEnabled = false });
+        Assert.True(await vm.MarkTaskCompletedAsync(id));
+        Assert.Equal(2, plays);
+
+        prefs.Save(new StartupViewPreferencesData());
+        await repo.SwitchPartitionAsync(new TodoPartitionKey("official", "other"));
+        var remote = await repo.CreateTaskAsync("同步");
+        await repo.MarkTaskCompletedAsync(remote, DateOnly.FromDateTime(DateTime.Now));
+        await vm.ReloadSnapshotAsync();
+        await repo.SwitchPartitionAsync(TodoPartitionKey.Guest());
+        await vm.ReloadSnapshotAsync();
+        Assert.Equal(2, plays);
+    }
+
+    [Fact]
     public async Task OfflineCrudDeleteListMovesToInboxAndRenamePreservesGroup()
     {
         var today = new DateOnly(2026, 12, 14);
@@ -239,20 +273,38 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
         var overdue2Id = await repo.CreateTaskAsync("逾期2", listId: listA, dueDate: twoDaysAgo, addToMyDay: false, today: today);
         var doneOverdueId = await repo.CreateTaskAsync("已完成逾期", dueDate: yesterday, addToMyDay: false, today: today);
         await repo.ToggleTaskCompletedAsync(doneOverdueId, today);
+        var oldDoneOverdueId = await repo.CreateTaskAsync("历史已完成逾期", dueDate: yesterday, addToMyDay: false, today: today);
+        await repo.ToggleTaskCompletedAsync(oldDoneOverdueId, today);
+
+        // Seed completion times independently of the machine's clock and time zone.
+        await using (var store = new SqliteTodoStore(repo.ActivePartition, _tempDir))
+        {
+            foreach (var (id, day) in new[] { (doneOverdueId, today), (oldDoneOverdueId, yesterday) })
+            {
+                var noon = day.ToDateTime(new TimeOnly(12, 0), DateTimeKind.Local).ToUniversalTime();
+                var completed = new TodoDateTime { DateTime = noon.ToString("O"), TimeZone = "UTC" };
+                await store.MutateRecordAndEnqueueAsync(id, TodoRecordKind.Task, localOnly: true, 1, completed.DateTime,
+                    record => new MutationDraft(TodoJson.SerializeTaskValue(
+                        TodoJson.ParseTaskValue(record!.ValueJson)! with { CompletedDateTime = completed })));
+            }
+        }
         var futureId = await repo.CreateTaskAsync("未来", dueDate: tomorrow, addToMyDay: false, today: today);
         await vm.ReloadSnapshotAsync();
 
         vm.SelectSmartFilter(TodoSmartFilter.MyDay);
         Assert.Equal(4, vm.MyDayCount);
         Assert.Equal(4, vm.ActiveTasks.Count);
+        Assert.Equal(new[] { doneOverdueId }, vm.CompletedTasks.Select(t => t.Id));
 
         vm.MyDayDisplayMode = MyDayDisplayMode.TodayOnly;
         Assert.Equal(2, vm.MyDayCount);
         Assert.Equal(new[] { manualId, dueTodayId }.OrderBy(x => x), vm.ActiveTasks.Select(t => t.Id).OrderBy(x => x));
+        Assert.Empty(vm.CompletedTasks);
 
         vm.MyDayDisplayMode = MyDayDisplayMode.ManualOnly;
         Assert.Equal(1, vm.MyDayCount);
         Assert.Equal(new[] { manualId }, vm.ActiveTasks.Select(t => t.Id));
+        Assert.Empty(vm.CompletedTasks);
         vm.MyDayDisplayMode = MyDayDisplayMode.IncludeOverdue;
 
         // Move task to listB and no-op when already in listB
@@ -409,6 +461,7 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
                         Value = JsonDocument.Parse("""{"title":"Null Created","status":"notStarted"}""").RootElement.Clone(),
                         CreatedAt = null,
                         UpdatedAt = "2026-12-01T00:00:00.000Z",
+                        LastActivityAt = "2023-01-01T00:00:00.000Z",
                     },
                 ]);
         }
@@ -422,10 +475,70 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
             new[] { "d-null-created-newest-updated", "a-tie", "b-tie", "c-newest-created-oldest-updated" },
             vm.ActiveTasks.Select(t => t.Id));
 
+        Assert.False(vm.IgnoreOrganizing);
+        vm.IgnoreOrganizing = true;
+        Assert.Equal(
+            new[] { "a-tie", "b-tie", "c-newest-created-oldest-updated", "d-null-created-newest-updated" },
+            vm.ActiveTasks.Select(t => t.Id));
+        vm.SelectSmartFilter(TodoSmartFilter.Inbox);
+        Assert.False(vm.IgnoreOrganizing);
+        Assert.Equal(TodoSortMode.Default, vm.SortMode);
+        vm.SelectSmartFilter(TodoSmartFilter.All);
+        Assert.True(vm.IgnoreOrganizing);
+        Assert.Equal(TodoSortMode.Updated, vm.SortMode);
+
         vm.SortMode = TodoSortMode.Created;
         Assert.Equal(
             new[] { "d-null-created-newest-updated", "c-newest-created-oldest-updated", "a-tie", "b-tie" },
             vm.ActiveTasks.Select(t => t.Id));
+    }
+
+    [Fact]
+    public async Task OrganizationFreezesActivityAndScopesSortToListAndPartition()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync();
+        var listId = await repo.CreateListAsync("清单");
+        var taskId = await repo.CreateTaskAsync("整理前");
+        var prior = (await repo.GetTaskAsync(taskId))!;
+        await repo.UpdateTaskDetailsAsync(taskId, tags: ["蓝色"], moveToListId: listId, dueDate: new DateOnly(2027, 2, 1));
+        var organized = (await repo.GetTaskAsync(taskId))!;
+        Assert.Equal(prior.UpdatedAt, organized.LastActivityAt);
+        Assert.NotEqual(prior.UpdatedAt, organized.UpdatedAt);
+        await repo.UpdateTaskDetailsAsync(taskId, note: "补充内容", tags: ["红色"]);
+        var edited = (await repo.GetTaskAsync(taskId))!;
+        Assert.Equal(edited.UpdatedAt, edited.LastActivityAt ?? edited.UpdatedAt);
+        Assert.NotEqual(prior.UpdatedAt, edited.LastActivityAt ?? edited.UpdatedAt);
+        var vm = new TodoWorkspaceViewModel(repo, () => null);
+        vm.SelectCustomList(listId);
+        vm.LoadViewModes(new Dictionary<string, string> { [vm.CurrentViewModeStorageKey] = "ByTag" });
+        Assert.Equal(TodoTaskViewMode.ByTag, vm.CurrentViewMode);
+        vm.SortMode = TodoSortMode.Updated;
+        vm.IgnoreOrganizing = true;
+        var reloaded = new TodoWorkspaceViewModel(repo, () => null);
+        reloaded.LoadViewModes(vm.ExportViewModes());
+        reloaded.LoadSortOptions(vm.ExportSortOptions());
+        reloaded.SelectCustomList(listId);
+        Assert.True(reloaded.IgnoreOrganizing);
+        Assert.Equal(TodoTaskViewMode.ByTag, reloaded.CurrentViewMode);
+        Assert.False(reloaded.GetSortOptions(listId).IgnoreOrganizing);
+        await repo.SwitchPartitionAsync(new TodoPartitionKey("official", "another-user"));
+        Assert.False(reloaded.IgnoreOrganizing);
+        Assert.Equal(TodoTaskViewMode.Flat, reloaded.CurrentViewMode);
+    }
+
+    [Fact]
+    public void SharedViewIgnoresOrganizationOnlyForRecentUpdates()
+    {
+        SharedTaskRecord[] tasks =
+        [
+            new() { Id = "old", UpdatedAt = "2026-01-01T00:00:00Z", LastActivityAt = "2020-01-01T00:00:00Z" },
+            new() { Id = "new", UpdatedAt = "2025-01-01T00:00:00Z" },
+        ];
+        var options = new TodoTaskSortOptions(TodoSortMode.Updated);
+        Assert.Equal("old", options.SortShared(tasks).First().Id);
+        Assert.Equal("new", (options with { IgnoreOrganizing = true }).SortShared(tasks).First().Id);
+        Assert.Equal("old", (options with { Mode = TodoSortMode.Importance, IgnoreOrganizing = true }).SortShared(tasks).First().Id);
     }
 
     [Fact]
@@ -501,6 +614,86 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
             var userTask = vm.GetAllTasksSnapshot().Single(t => t.Id == userTaskId);
             Assert.Equal("用户B标题", userTask.Title);
             Assert.NotEqual(guestTaskId, userTaskId);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SnoozeTaskReminderAsync_UpdatesOnlyTargetedReminderAndPreservesSiblings()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"yunle-snooze-multi-{Guid.NewGuid():N}");
+        try
+        {
+            await using var repo = new TodoRepository(tempRoot);
+            await repo.InitializeAsync(new TodoPartitionKey("official", "uid-1"));
+
+            var taskId = await repo.CreateTaskAsync("吃药");
+            await repo.UpdateTaskDetailsAsync(
+                taskId,
+                reminderDateTime: new TodoDateTime { DateTime = "2027-01-14T04:30:00Z", TimeZone = "UTC" },
+                isReminderOn: true,
+                additionalReminders:
+                [
+                    new TodoReminderEntry { Id = "rem-eve", DateTime = "2027-01-14T10:30:00Z", TimeZone = "UTC" },
+                ],
+                replaceAdditionalReminders: true);
+
+            var snoozeTarget = new DateTimeOffset(2027, 1, 14, 10, 45, 0, TimeSpan.Zero);
+            await repo.SnoozeTaskReminderAsync(taskId, snoozeTarget, reminderId: "rem-eve");
+
+            var updated = await repo.GetTaskAsync(taskId);
+            Assert.NotNull(updated);
+            Assert.Equal(2, updated!.EffectiveReminders.Count);
+            Assert.Equal("2027-01-14T04:30:00Z", updated.ReminderDateTime!.DateTime);
+            Assert.Single(updated.AdditionalReminders);
+            Assert.Equal("rem-eve", updated.AdditionalReminders[0].Id);
+            Assert.True(TodoReminderSelection.TryParseReminderUtc(updated.AdditionalReminders[0].AsDateTime(), out var parsedSnooze));
+            Assert.Equal(snoozeTarget, parsedSnooze);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ViewModel_AddRemoveAndSaveDraftAdditionalRemindersRespectsMaxLimit()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"yunle-vm-multi-rem-{Guid.NewGuid():N}");
+        try
+        {
+            await using var repo = new TodoRepository(tempRoot);
+            var vm = new TodoWorkspaceViewModel(repo, () => null, () => new DateOnly(2027, 1, 14));
+            await vm.InitializeAsync(TodoDeploymentConfig.Official, AuthSnapshot.Guest);
+
+            var taskId = await repo.CreateTaskAsync("多提醒草稿");
+            await vm.ReloadSnapshotAsync();
+            var task = vm.GetAllTasksSnapshot().Single(t => t.Id == taskId);
+            vm.SelectTask(task);
+
+            Assert.True(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 9, 0, 0, TimeSpan.Zero)));
+            Assert.True(vm.DraftReminderEnabled);
+            Assert.Empty(vm.DraftAdditionalReminders);
+            Assert.True(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 10, 0, 0, TimeSpan.Zero)));
+            Assert.True(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 11, 0, 0, TimeSpan.Zero)));
+            Assert.True(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 12, 0, 0, TimeSpan.Zero)));
+            Assert.True(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 13, 0, 0, TimeSpan.Zero)));
+            Assert.False(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 14, 0, 0, TimeSpan.Zero)));
+            Assert.Equal(4, vm.DraftAdditionalReminders.Count);
+
+            var removeId = vm.DraftAdditionalReminders[0].Id;
+            Assert.True(vm.RemoveDraftAdditionalReminder(removeId));
+            Assert.Equal(3, vm.DraftAdditionalReminders.Count);
+
+            await vm.SaveSelectedTaskDraftAsync();
+            var saved = vm.GetAllTasksSnapshot().Single(t => t.Id == taskId);
+            Assert.Equal(4, saved.EffectiveReminders.Count);
+            Assert.Equal(3, saved.AdditionalReminders.Count);
         }
         finally
         {

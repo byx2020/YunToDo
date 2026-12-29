@@ -249,8 +249,9 @@ describe('shared project list UI components', () => {
       getDeploymentId: () => 'dep-drawer',
       isOnline: () => true,
     })
-    await sharedStore.selectSharedList(listId)
-    sharedStore.selectedTaskId = taskId
+    expect(await sharedStore.openSharedTask(listId, taskId)).toBe(true)
+    expect(sharedStore.selectedTaskId).toBe(taskId)
+    expect(sharedStore.activeSharedListId).toBe(listId)
 
     const el = document.body.appendChild(document.createElement('div'))
     const app = createApp(SharedTaskDetailDrawer)
@@ -1748,7 +1749,23 @@ describe('shared project list UI components', () => {
     await flushUi()
 
     // Switch to grouped-by-tag view: shows empty pinned Android bucket and allows quick-add inside Android group
-    const viewToggleBtn = el.querySelector<HTMLButtonElement>('[data-testid="toggle-shared-view-mode-button"]')!
+    const viewToggleBtn = el.querySelector<HTMLButtonElement>('[data-testid="task-view-menu"]')!
+    viewToggleBtn.click()
+    await flushUi()
+    document.body.querySelector<HTMLInputElement>('[data-testid="task-group-byTag"]')!.click()
+    await flushUi()
+    expect(sharedStore.currentViewMode).toBe('byTag')
+    const checkbox = document.body.querySelector<HTMLInputElement>('[data-testid="task-ignore-organizing"]')!
+    expect(checkbox.checked).toBe(false)
+    checkbox.click()
+    await flushUi()
+    expect(sharedStore.ignoreOrganizing).toBe(true)
+    document.body.querySelector<HTMLInputElement>('[data-testid="task-sort-created"]')!.click()
+    await flushUi()
+    expect(document.body.querySelector('[data-testid="task-ignore-organizing"]')).toBeNull()
+    document.body.querySelector<HTMLInputElement>('[data-testid="task-sort-updated"]')!.click()
+    await flushUi()
+    expect(document.body.querySelector<HTMLInputElement>('[data-testid="task-ignore-organizing"]')!.checked).toBe(true)
     viewToggleBtn.click()
     await flushUi()
     expect(el.textContent).toContain('Android')

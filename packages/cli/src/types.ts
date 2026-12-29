@@ -40,6 +40,50 @@ export interface PersonalTaskLinkedResource {
   externalId?: string
 }
 
+export interface PersonalTaskAttachmentMeta {
+  id: string
+  name: string
+  contentType: string
+  size: number
+  sha256: string
+  width?: number
+  height?: number
+  createdAt?: string
+}
+
+export type TodoRecurrencePreset = 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'yearly'
+
+export interface TodoRecurrencePattern {
+  type: string
+  interval?: number
+  daysOfWeek?: string[]
+  dayOfMonth?: number
+  month?: number
+  index?: string
+  firstDayOfWeek?: string
+  [key: string]: unknown
+}
+
+export interface TodoRecurrenceRange {
+  type: string
+  startDate?: string
+  endDate?: string
+  numberOfOccurrences?: number
+  [key: string]: unknown
+}
+
+export interface TodoRecurrence {
+  pattern: TodoRecurrencePattern
+  range?: TodoRecurrenceRange
+  [key: string]: unknown
+}
+
+export interface TodoReminderEntry {
+  id: string
+  dateTime: string
+  timeZone?: string
+}
+
 export interface PersonalTaskValue {
   title: string
   status: TodoStatus
@@ -52,9 +96,10 @@ export interface PersonalTaskValue {
   startDateTime?: SharedTaskDueDateTime
   reminderDateTime?: SharedTaskDueDateTime
   isReminderOn?: boolean
+  additionalReminders?: TodoReminderEntry[]
   myDayDate?: string
   tags?: string[]
-  recurrence?: Record<string, unknown>
+  recurrence?: TodoRecurrence | Record<string, unknown>
   checklistItems?: PersonalTaskChecklistItem[]
   linkedResources?: PersonalTaskLinkedResource[]
   attachments?: unknown[]
@@ -77,6 +122,7 @@ export interface PersonalTaskRecord {
   version: number
   value: PersonalTaskValue | null
   createdAt?: string | null
+  lastActivityAt?: string
   updatedAt: string
   deletedAt: string | null
 }
@@ -201,6 +247,7 @@ export interface SharedTaskRecord {
   completedByUid: string | null
   completedAt: string | null
   createdAt: string
+  lastActivityAt?: string
   updatedAt: string
   deletedAt: string | null
   canDelete?: boolean
@@ -337,9 +384,15 @@ export interface SafeTaskUpdateSpec {
   title?: string
   status?: TodoStatus
   importance?: SharedTaskImportance
+  targetListId?: string | null
+  myDayDate?: string | null
+  requireExactVersion?: boolean
   noteAppend?: string
   noteReplace?: string
   dueDateTime?: SharedTaskDueDateTime | null
+  reminderDateTime?: SharedTaskDueDateTime | null
+  additionalReminders?: TodoReminderEntry[] | null
+  recurrence?: TodoRecurrence | null
   addLinks?: SafeLinkInput[]
   addTags?: string[]
   removeTags?: string[]
@@ -391,6 +444,46 @@ export interface TaskPermissions {
   canDelete: boolean
 }
 
+export type TaskSortField = 'updated' | 'created' | 'due' | 'importance' | 'status'
+
+export interface TaskQueryFilter {
+  all?: boolean
+  statusCsv?: string
+  assignee?: string
+  currentUid: string
+  search?: string
+  myDay?: boolean
+  important?: boolean
+  dueBeforeDateKey?: string
+  dueBeforeMs?: number
+  updatedSinceMs?: number
+  sort?: TaskSortField
+  limit?: number
+  todayDateKey?: string
+}
+
+export interface CompactTaskItem {
+  id: string
+  shortId: string
+  scope: TodoListScope
+  listId: string | null
+  listTitle: string
+  title: string
+  status: TodoStatus
+  importance: SharedTaskImportance
+  tags: string[]
+  assigneeUid?: string | null
+  myDayDate?: string
+  dueDateTime?: string
+  updatedAt?: string
+  lastActivityAt?: string
+  stepProgress?: string
+  linkCount?: number
+  attachmentCount?: number
+  hasNote: boolean
+  notePreview?: string
+}
+
 export interface UnifiedTaskPresentation {
   scope: TodoListScope
   id: string
@@ -398,14 +491,29 @@ export interface UnifiedTaskPresentation {
   title: string
   status: TodoStatus
   importance: SharedTaskImportance
+  listId?: string | null
   listTitle?: string
   tags?: string[]
   assigneeUid?: string | null
+  myDayDate?: string
   dueDateTime?: string
+  dueTimeZone?: string
   completedDateTime?: string
+  completedTimeZone?: string
+  createdAt?: string | null
+  updatedAt?: string
+  lastActivityAt?: string
+  isReminderOn?: boolean
+  reminderDateTime?: string
+  reminderTimeZone?: string
+  additionalReminders?: TodoReminderEntry[]
+  recurrence?: TodoRecurrence | Record<string, unknown>
+  recurrenceLabel?: string
   bodyContent?: string
+  plainBodyContent?: string
   checklistItems?: Array<{ id?: string, displayName: string, isChecked: boolean }>
   linkedResources?: Array<{ webUrl?: string, displayName?: string }>
+  attachments?: PersonalTaskAttachmentMeta[]
   permissions: TaskPermissions
 }
 

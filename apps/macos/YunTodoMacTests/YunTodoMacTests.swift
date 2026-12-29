@@ -101,6 +101,54 @@ nonisolated final class YunTodoMacTests: XCTestCase {
     }
 
     @MainActor
+    func testChimeOnlyForSuccessfulLocalCompletion() throws {
+        let suite = "fun.yunle.todo.mac.tests.\(UUID().uuidString.lowercased())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let dbUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunle-mac-chime-\(UUID().uuidString.lowercased()).sqlite")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dbUrl)
+        }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbUrl)
+        let api = MockTodoApiClient()
+        let repo = TodoRepository(
+            localStore: store,
+            syncEngine: TodoSyncEngine(localStore: store, apiClient: api),
+            activeUidDefaults: defaults, onDataChanged: {}
+        )
+
+        var plays = 0
+        let feedback = TodoFeedbackEngine(defaults: defaults) { plays += 1 }
+        repo.onTaskCompleted = { feedback.playCompletionSound() }
+        let id = try XCTUnwrap(repo.createTask(title: "测试提示音")).id
+        XCTAssertNotNil(repo.toggleTaskCompleted(taskId: id))
+        XCTAssertEqual(plays, 1)
+        repo.setTaskStatus(taskId: id, status: .completed)
+        _ = repo.toggleTaskCompleted(taskId: id)
+        XCTAssertTrue(repo.undoStatusTransition(taskId: id, previousStatus: .completed, spawnedChildId: nil))
+        XCTAssertNil(repo.toggleTaskCompleted(taskId: "missing"))
+        XCTAssertEqual(plays, 1)
+
+        defaults.set(false, forKey: TodoFeedbackPreferences.soundEnabledKey)
+        repo.setTaskStatus(taskId: id, status: .notStarted)
+        repo.setTaskStatus(taskId: id, status: .completed)
+        defaults.set(true, forKey: TodoFeedbackPreferences.soundEnabledKey)
+        repo.setActiveSession(uid: "other", sessionId: "new")
+        let remote = TodoRecord(
+            id: "remote", kind: .task, version: 1,
+            valueJson: #"{"title":"同步完成","status":"completed"}"#,
+            updatedAt: "2026-12-01T12:00:00Z"
+        )
+        try store.putRecords(uid: "other", records: [remote])
+        repo.refreshSnapshot()
+        XCTAssertTrue(repo.getTask(taskId: "remote")?.value.isCompleted == true)
+        repo.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
+        XCTAssertEqual(plays, 1)
+    }
+
+    @MainActor
     func testOfflineGuestCrudAndMergeOnSignIn() throws {
         let now = TodoDateUtils.currentEpochMillis()
         let authStorage = InMemoryAuthStorage(nowMs: { now })
@@ -162,6 +210,11 @@ nonisolated final class YunTodoMacTests: XCTestCase {
         container.handleIncomingURL(URL(string: "fun.yunle.todo://open?view=important&taskId=TASK-123")!)
         XCTAssertEqual(container.requestedFilterKey, "important")
         XCTAssertEqual(container.pendingDeepLinkTaskId, "task-123")
+        container.handleIncomingURL(URL(string: "fun.yunle.todo://open?scope=shared&listId=\(UUID())&taskId=\(UUID())")!)
+        XCTAssertNil(container.pendingDeepLinkTaskId)
+        XCTAssertNil(container.requestedFilterKey)
+        XCTAssertNil(container.pendingSharedTaskLink)
+        XCTAssertNotNil(container.sharedLinkError)
 
         container.handleIncomingURL(URL(string: "fun.yunle.todo://quick-add")!)
         XCTAssertTrue(container.isQuickAddPresented)
@@ -668,5 +721,83 @@ nonisolated final class YunTodoMacTests: XCTestCase {
         let resolved = try await authTask.value
         XCTAssertEqual(resolved, matching)
         XCTAssertFalse(presenter.hasActiveAttempt)
+    }
+
+    func testMacRowHighlightOpacityHierarchy() {
+        for isDark in [false, true] {
+            let idle = MacRowHighlightStyle.fillOpacity(
+                selected: false,
+                focused: false,
+                hovered: false,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: false
+            )
+            let hovered = MacRowHighlightStyle.fillOpacity(
+                selected: false,
+                focused: false,
+                hovered: true,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: false
+            )
+            let selectedInactive = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: false,
+                hovered: false,
+                isWindowActive: false,
+                isDark: isDark,
+                isHighContrast: false
+            )
+            let selectedUnfocused = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: false,
+                hovered: false,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: false
+            )
+            let selectedFocused = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: true,
+                hovered: false,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: false
+            )
+            let hcInactive = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: false,
+                hovered: false,
+                isWindowActive: false,
+                isDark: isDark,
+                isHighContrast: true
+            )
+            let hcUnfocused = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: false,
+                hovered: false,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: true
+            )
+            let hcFocused = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: true,
+                hovered: false,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: true
+            )
+
+            XCTAssertEqual(idle, 0)
+            XCTAssertGreaterThan(hovered, 0)
+            XCTAssertLessThan(hovered, selectedInactive)
+            XCTAssertLessThan(selectedInactive, selectedUnfocused)
+            XCTAssertLessThan(selectedUnfocused, selectedFocused)
+            XCTAssertLessThan(selectedFocused, hcFocused)
+            XCTAssertLessThan(hcInactive, hcUnfocused)
+            XCTAssertLessThan(hcUnfocused, hcFocused)
+        }
     }
 }

@@ -45,7 +45,7 @@ function decodeHtmlEntities(raw: string): string {
     .replace(/&amp;/gi, '&')
 }
 
-function extractPlainTextNote(body: string | { content: string, contentType: 'text' | 'html' } | undefined): string {
+export function extractPlainTextNote(body: string | { content: string, contentType: 'text' | 'html' } | undefined): string {
   if (!body)
     return ''
   if (typeof body === 'string')
@@ -358,7 +358,7 @@ export function projectPersonalTasksForSharedCopy(
       omittedSummary.attachmentsStripped += 1
     if (src.recurrence)
       omittedSummary.recurrenceStripped += 1
-    if (src.isReminderOn || src.reminderDateTime)
+    if (src.isReminderOn || src.reminderDateTime || (Array.isArray(src.additionalReminders) && src.additionalReminders.length > 0))
       omittedSummary.remindersStripped += 1
     if (src.myDayDate)
       omittedSummary.myDayStripped += 1

@@ -47,7 +47,7 @@ public partial class App : Application
 
     private AppActivationArguments? _initialActivation;
     private string? _pendingInviteToken;
-    private (string Action, string TaskId, string? PartitionToken)? _pendingToastAction;
+    private (string Action, string TaskId, string? PartitionToken, string? ReminderId)? _pendingToastAction;
     private MainWindow? _window;
 
     public App()
@@ -58,7 +58,7 @@ public partial class App : Application
         _sharedApiClient = new HttpSharedListApiClient(_deployment, _coordinator.AuthClient);
         _attachmentClient = new HttpTodoAttachmentApiClient(_deployment, _coordinator.AuthClient);
         _syncEngine = new TodoSyncEngine(_apiClient);
-        _viewModel = new TodoWorkspaceViewModel(_repository, () => _syncEngine);
+        _viewModel = new TodoWorkspaceViewModel(_repository, () => _syncEngine, playCompletionSound: CompletionSound.Play);
         _viewModel.SnapshotReloaded += OnViewModelSnapshotReloaded;
     }
 
@@ -225,7 +225,7 @@ public partial class App : Application
         if (activation.Kind == ExtendedActivationKind.ToastNotification
             && activation.Data is IToastNotificationActivatedEventArgs toastArgs)
         {
-            var parsed = WindowsReminderScheduler.ParseActivationArguments(toastArgs.Argument);
+            var parsed = WindowsReminderScheduler.ParseActivationArgumentsWithReminder(toastArgs.Argument);
             if (parsed.HasValue)
             {
                 _pendingToastAction = parsed.Value;
@@ -523,7 +523,7 @@ public partial class App : Application
         if (_pendingToastAction is { } toastAction)
         {
             _pendingToastAction = null;
-            await _window.HandleToastActionAsync(toastAction.Action, toastAction.TaskId, toastAction.PartitionToken);
+            await _window.HandleToastActionAsync(toastAction.Action, toastAction.TaskId, toastAction.PartitionToken, toastAction.ReminderId);
         }
     }
 }

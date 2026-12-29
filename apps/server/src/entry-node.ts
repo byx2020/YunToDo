@@ -5,10 +5,12 @@ import process from 'node:process'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { serve } from '@hono/node-server'
-import { createServerApp } from './app.js'
+import { createServerApp, resolveAttachmentClient } from './app.js'
 import { resolveServerConfig } from './config.js'
+import { createSimulationServer } from './simulation-control.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from './storage/node-sqlite-store.js'
 import { createPostgresTodoStore } from './storage/postgres-store.js'
+import { todoSimulation } from './todo-simulation.js'
 
 const MIME_TYPES = new Map<string, string>([
   ['.html', 'text/html; charset=utf-8'],
@@ -101,6 +103,8 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
     ? path.resolve(staticDirRaw)
     : null
 
+  const cosClient = resolveAttachmentClient({ config })
+  let control: ReturnType<typeof createSimulationServer> | undefined
   let store: TodoStore & Partial<AuthStore>
   let closeStore: () => Promise<void>
 
@@ -110,6 +114,10 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
       sslCa: config.databaseCa || undefined,
     })
     store = pgStore
+    if (env.NODE_ENV === 'production' && config.authMode === 'external'
+      && config.externalAuthIssuer === 'https://auth.yunle.fun/api/auth' && config.todoResource === 'https://todo-api.yunle.fun') {
+      control = createSimulationServer('todo', todoSimulation(pgStore, cosClient))
+    }
     closeStore = () => pgStore.close()
   }
   else {
@@ -142,10 +150,13 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
     }
   }
 
+  const shutdownController = new AbortController()
   const app = createServerApp({
     config,
     store,
+    cosClient,
     serveRuntimeConfig: Boolean(staticDir),
+    shutdownSignal: shutdownController.signal,
   })
 
   if (staticDir && existsSync(staticDir)) {
@@ -164,6 +175,7 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
         : reqPath
       if (
         normalizedReqPath.startsWith('/api/')
+        || normalizedReqPath.startsWith('/.well-known/oauth-')
         || normalizedReqPath.startsWith('/v1/')
         || normalizedReqPath.startsWith('/internal/')
         || normalizedReqPath === '/health'
@@ -214,6 +226,19 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
     })
   }
 
+  if (control) {
+    const listener = control
+    await new Promise<void>((resolve, reject) => {
+      listener.once('error', reject)
+      listener.listen(3796, hostname, () => {
+        listener.removeListener('error', reject)
+        resolve()
+      })
+    }).catch(async (error) => {
+      await closeStore()
+      throw error
+    })
+  }
   return new Promise((resolve) => {
     const server = serve(
       {
@@ -230,8 +255,32 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
           port: info.port,
           close: () =>
             new Promise<void>((closeResolve, closeReject) => {
+              shutdownController.abort()
+              const closeIdle = () => {
+                if ('closeIdleConnections' in server && typeof server.closeIdleConnections === 'function')
+                  server.closeIdleConnections()
+                if (control && 'closeIdleConnections' in control && typeof control.closeIdleConnections === 'function')
+                  control.closeIdleConnections()
+              }
+              // Reap keep-alive sockets as in-flight responses (e.g. SSE streams ending via abort) finish.
+              const idleSweepTimer = setInterval(closeIdle, 100)
+              idleSweepTimer.unref()
+              const forceCloseTimer = setTimeout(() => {
+                if ('closeAllConnections' in server && typeof server.closeAllConnections === 'function')
+                  server.closeAllConnections()
+                if (control && 'closeAllConnections' in control && typeof control.closeAllConnections === 'function')
+                  control.closeAllConnections()
+              }, 5_000)
+              forceCloseTimer.unref()
               server.close(async (err) => {
+                clearInterval(idleSweepTimer)
+                clearTimeout(forceCloseTimer)
                 try {
+                  if (control) {
+                    if ('closeIdleConnections' in control && typeof control.closeIdleConnections === 'function')
+                      control.closeIdleConnections()
+                    await new Promise<void>(resolve => control!.close(() => resolve()))
+                  }
                   await closeStore()
                 }
                 catch (closeError) {
@@ -243,6 +292,7 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
                 else
                   closeResolve()
               })
+              closeIdle()
             }),
         })
       },
@@ -322,13 +372,13 @@ if (isDirectEntry && process.argv.includes('--check')) {
 else if (isDirectEntry) {
   startNodeServer()
     .then((handle) => {
-      console.warn(`[yunle-todo-server] listening on ${handle.url}`)
+      process.stdout.write(`[yunle-todo-server] listening on ${handle.url}\n`)
       let shuttingDown = false
       const shutdown = (signal: NodeJS.Signals) => {
         if (shuttingDown)
           return
         shuttingDown = true
-        console.warn(`[yunle-todo-server] received ${signal}, shutting down`)
+        process.stdout.write(`[yunle-todo-server] received ${signal}, shutting down\n`)
         const forceTimer = setTimeout(() => {
           console.error('[yunle-todo-server] forced shutdown after timeout')
           process.exit(1)

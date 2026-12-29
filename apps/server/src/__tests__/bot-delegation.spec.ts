@@ -3,12 +3,17 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
+import { Hono } from 'hono'
 import { describe, expect, it } from 'vitest'
 import { createServerApp } from '../app.js'
 import { resolveServerConfig } from '../config.js'
 import { createEntitlementResolver } from '../entitlements/resolver.js'
+import { createBotDelegationRoutes } from '../integrations/bot-delegation-routes.js'
+import { createD1Store } from '../storage/d1-store.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
+import { createTodoEventHub } from '../todo/events.js'
 import { validateMutationRequest } from '../todo/validation.js'
+import { createD1TestDatabase } from './d1-shim.js'
 
 const DELEGATION_SECRET = 'bot-todo-delegation-secret-at-least-32-chars!!'
 
@@ -22,6 +27,17 @@ function createSqliteTodoStore() {
     .join('\n\n')
   initNodeSqliteSchema(db, migrationSql)
   return createNodeSqliteStore(db)
+}
+
+function createD1TodoStore() {
+  const dir = fileURLToPath(new URL('../../migrations', import.meta.url).href)
+  const migrationSql = readdirSync(dir)
+    .filter(name => /^\d+_.*\.sql$/.test(name))
+    .sort()
+    .map(name => readFileSync(path.join(dir, name), 'utf8'))
+    .join('\n\n')
+  const { d1 } = createD1TestDatabase(migrationSql)
+  return createD1Store(d1)
 }
 
 function signDelegationHeaders(input: {
@@ -408,5 +424,99 @@ describe('first-party YunBot delegation routes (/internal/bot/todos/*)', () => {
       body: '{}',
     })
     expect(res.status).toBe(404)
+  })
+
+  it('does not mount /internal/bot/todos/mcp or /v2/* and deduplicates legacy create retries across SQLite and D1', async () => {
+    const fixedNowMs = Date.parse('2026-12-29T08:00:00Z')
+    const nowSec = Math.floor(fixedNowMs / 1000)
+
+    const externalApp = createServerApp({
+      config: resolveServerConfig({
+        AUTH_MODE: 'external',
+        EXTERNAL_AUTH_ISSUER: 'https://auth.yunle.fun/api/auth',
+        TODO_RESOURCE: 'https://todo-api.yunle.fun',
+        EXTERNAL_REQUIRE_STATUS_CHECK: 'false',
+        ALLOWED_SUBJECTS: 'uid-alice',
+        REQUIRE_SUBJECT_ALLOWLIST: 'true',
+        TODO_BOT_DELEGATION_SECRET: DELEGATION_SECRET,
+      }),
+      store: createSqliteTodoStore(),
+      now: () => fixedNowMs,
+    })
+
+    for (const removedPath of [
+      '/internal/bot/todos/mcp',
+      '/internal/bot/todos/v2/lists',
+      '/internal/bot/todos/v2/create',
+    ]) {
+      const removedRes = await externalApp.request(removedPath, {
+        method: 'POST',
+        headers: signDelegationHeaders({
+          path: removedPath,
+          uid: 'uid-alice',
+          bodyText: '{}',
+          timestampSec: nowSec,
+        }),
+        body: '{}',
+      })
+      expect(removedRes.status).toBe(404)
+    }
+
+    for (const [label, store] of [
+      [
+        'sqlite',
+        createSqliteTodoStore(),
+      ],
+      [
+        'd1',
+        createD1TodoStore(),
+      ],
+    ] as const) {
+      const eventHub = createTodoEventHub()
+      let personalEvents = 0
+      let pushSchedules = 0
+      const unsub = eventHub.subscribe('uid-alice', (e) => {
+        if (e.type === 'todos_changed')
+          personalEvents += 1
+      })
+      const app = new Hono()
+      app.route('/internal/bot/todos', createBotDelegationRoutes({
+        store,
+        secret: DELEGATION_SECRET,
+        allowedSubjects: ['uid-alice'],
+        requireSubjectAllowlist: true,
+        requireAccountStatusCheck: true,
+        checkAccountStatus: async () => 'allow',
+        eventHub,
+        onTodosChanged: () => {
+          pushSchedules += 1
+        },
+        now: () => fixedNowMs,
+      }))
+      const createPath = '/internal/bot/todos/create'
+      const body = JSON.stringify({
+        taskId: randomUUID(),
+        mutationId: randomUUID(),
+        title: label,
+      })
+      const send = () => app.request(createPath, {
+        method: 'POST',
+        headers: signDelegationHeaders({
+          path: createPath,
+          uid: 'uid-alice',
+          bodyText: body,
+          timestampSec: nowSec,
+        }),
+        body,
+      })
+      const first = await send()
+      const retry = await send()
+      expect(first.status).toBe(200)
+      expect(retry.status).toBe(200)
+      expect(await retry.json()).toEqual(await first.json())
+      expect(personalEvents).toBe(1)
+      expect(pushSchedules).toBe(1)
+      unsub()
+    }
   })
 })

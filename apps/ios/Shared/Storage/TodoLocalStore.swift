@@ -13,10 +13,12 @@ nonisolated struct PulledApplyResult: Equatable, Sendable {
 nonisolated struct RecurringCompletionResult: Sendable {
     var updatedParent: TodoRecord
     var spawnedSuccessor: TodoRecord?
+    var newlyCompleted: Bool = false
 }
 
 nonisolated protocol TodoLocalStore: Sendable {
     func tryListRecords(uid: String) throws -> [TodoRecord]
+    func tryListActiveRecords(uid: String) throws -> [TodoRecord]
     func listRecords(uid: String) -> [TodoRecord]
     func getRecord(uid: String, id: String) -> TodoRecord?
     func putRecords(uid: String, records: [TodoRecord]) throws
@@ -98,6 +100,7 @@ nonisolated protocol TodoLocalStore: Sendable {
     ) throws -> TodoRecord?
 
     func confirmMutation(uid: String, mutationId: String, serverRecord: TodoRecord) throws
+
     @discardableResult
     func resolveDroppedMutation(
         uid: String,
@@ -135,6 +138,10 @@ nonisolated extension TodoLocalStore {
             mutationIdOverride: nil,
             transform: transform
         )
+    }
+
+    func tryListActiveRecords(uid: String) throws -> [TodoRecord] {
+        try tryListRecords(uid: uid).filter { $0.deletedAt == nil && $0.valueJson != nil }
     }
 
     @discardableResult

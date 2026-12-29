@@ -299,10 +299,72 @@ class TodoJsonAndDateTest {
             groupTags = listOf("iOS", "P1"),
             tagFilter = TodoTagHelper.TagFilter.All,
         )
+        val colors = TodoTagHelper.groupTasksByTag(
+            items = listOf("蓝色类别", "Work", "红色类别", "iOS", "红色类别").withIndex().toList(),
+            tagsForItem = { listOf(it.value) },
+            groupTags = listOf("iOS"),
+        )
+        assertEquals(listOf("iOS", "红色类别", "蓝色类别", "Work"), colors.map { it.label })
+        assertEquals(listOf(2, 4), colors[1].items.map { it.index })
         assertEquals(listOf("iOS", "P1", "Frontend", "未分类"), buckets.map { it.label })
         assertEquals(listOf(listOf("1"), emptyList(), listOf("2"), listOf("3")), buckets.map { b -> b.items.map { it.id } })
         assertEquals(listOf(true, true, false, false), buckets.map { it.isPinned })
         assertEquals(listOf(false, false, false, true), buckets.map { it.isUncategorized })
+    }
+
+    @Test
+    fun formatReminderDisplayOmitsDateMatchingDueKeyAndMatchesMyDayExcludesOldCompletedOverdue() {
+        val zone = java.time.ZoneId.systemDefault()
+        val now = java.time.ZonedDateTime.of(2026, 12, 28, 10, 0, 0, 0, zone)
+        val reminder = `fun`.yunle.todo.data.model.TodoDateTime(
+            dateTime = "2027-01-14T12:30:00",
+            timeZone = zone.id,
+        )
+        assertEquals("12:30", TodoDateUtils.formatReminderDisplay(reminder, now = now, omitDateMatchingDueKey = "2027-01-14"))
+        assertEquals("2027/1/14 12:30", TodoDateUtils.formatReminderDisplay(reminder, now = now, omitDateMatchingDueKey = "2027-01-15"))
+        assertEquals("2027/1/14 12:30", TodoDateUtils.formatReminderDisplay(reminder, now = now, omitDateMatchingDueKey = null))
+
+        val today = LocalDate.of(2026, 12, 28)
+        val oldDone = `fun`.yunle.todo.data.model.TodoTaskValue(
+            title = "old",
+            status = `fun`.yunle.todo.data.model.TodoStatus.COMPLETED,
+            dueDateTime = `fun`.yunle.todo.data.model.TodoDateTime("2026-12-20T00:00:00.0000000", "UTC"),
+            completedDateTime = `fun`.yunle.todo.data.model.TodoDateTime("2026-12-21T00:00:00.0000000", "UTC"),
+            rawJson = "{}",
+        )
+        val doneToday = oldDone.copy(
+            title = "today-done",
+            completedDateTime = `fun`.yunle.todo.data.model.TodoDateTime("2026-12-28T04:00:00Z", "UTC"),
+        )
+        assertFalse(oldDone.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.INCLUDE_OVERDUE, today))
+        assertTrue(doneToday.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.INCLUDE_OVERDUE, today))
+        assertFalse(doneToday.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.TODAY_ONLY, today))
+        assertFalse(doneToday.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.MANUAL_ONLY, today))
+
+        val multiRaw = TodoJson.buildNewTaskJson(
+            title = "双提醒",
+            reminderDateTime = `fun`.yunle.todo.data.model.TodoDateTime("2027-01-14T18:30:00", zone.id),
+            isReminderOn = true,
+            additionalReminders = listOf(
+                `fun`.yunle.todo.data.model.TodoReminderEntry("rem-noon", "2027-01-14T12:30:00", zone.id),
+            ),
+        )
+        val parsedMulti = TodoJson.parseTaskValue(multiRaw)
+        assertEquals(2, parsedMulti.effectiveReminders().size)
+        assertEquals("2027-01-14T12:30:00", parsedMulti.effectiveReminders()[0].dateTime)
+        assertEquals(
+            "12:30 +1",
+            TodoDateUtils.formatTaskRemindersDisplay(parsedMulti, now = now, omitDateMatchingDueKey = "2027-01-14"),
+        )
+        val singleJson = TodoJson.updateTaskJson(
+            existingRawJson = multiRaw,
+            reminders = OptionalPatch.Set(listOf(parsedMulti.effectiveReminders()[1])),
+        )
+        assertFalse(JSONObject(singleJson).has("additionalReminders"))
+        val k3 = `fun`.yunle.todo.notifications.TodoReminderScheduler.parseCompositeKey("u1\u0000t1\u000012345")
+        val k4 = `fun`.yunle.todo.notifications.TodoReminderScheduler.parseCompositeKey("u1\u0000t1\u0000rem-2\u000012345")
+        assertEquals("primary", k3?.reminderId)
+        assertEquals("rem-2", k4?.reminderId)
     }
 
     private fun assertNotNullOrError(value: String?) {

@@ -50,20 +50,75 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     private readonly TodoRepository _repository;
     private readonly Func<TodoSyncEngine?> _syncEngineProvider;
     private readonly Func<DateOnly> _todayProvider;
+    private readonly Action? _playCompletionSound;
 
     private TodoSmartFilter _currentFilter = TodoSmartFilter.MyDay;
-    private TodoSortMode _sortMode = TodoSortMode.Default;
+    private readonly Dictionary<string, TodoTaskSortOptions> _sortByKey = new(StringComparer.OrdinalIgnoreCase);
     private MyDayDisplayMode _myDayDisplayMode = MyDayDisplayMode.IncludeOverdue;
+
+    public string ViewPreferenceKey(string route) => $"{ActivePartition.PartitionToken}:{route}";
+
+    public TodoTaskSortOptions GetSortOptions(string? sharedListId = null)
+    {
+        var route = sharedListId is null ? CurrentViewModeStorageKey : $"shared:{sharedListId}";
+        if (_sortByKey.TryGetValue(ViewPreferenceKey(route), out var saved)
+            && (sharedListId is null || saved.Mode is not (TodoSortMode.Manual or TodoSortMode.Default)))
+            return saved;
+        return new TodoTaskSortOptions(sharedListId is null ? TodoSortMode.Default : TodoSortMode.Updated);
+    }
 
     public TodoSortMode SortMode
     {
-        get => _sortMode;
-        set
+        get => GetSortOptions().Mode;
+        set => SetSortOptions(GetSortOptions() with { Mode = value });
+    }
+
+    public bool IgnoreOrganizing
+    {
+        get => GetSortOptions().IgnoreOrganizing;
+        set => SetSortOptions(GetSortOptions() with { IgnoreOrganizing = value });
+    }
+
+    public void SetSortOptions(TodoTaskSortOptions options, string? sharedListId = null)
+    {
+        var previous = GetSortOptions(sharedListId);
+        if (previous == options)
+            return;
+        var route = sharedListId is null ? CurrentViewModeStorageKey : $"shared:{sharedListId}";
+        _sortByKey[ViewPreferenceKey(route)] = options;
+        if (sharedListId is null && _viewModeByKey.Remove(route, out var legacy))
+            _viewModeByKey.TryAdd(ViewPreferenceKey(route), legacy);
+        if (sharedListId is null)
         {
-            if (SetProperty(ref _sortMode, value))
-                ApplyCurrentFilter();
+            NotifySortChanges(previous);
+            ApplyCurrentFilter();
         }
     }
+
+    private void NotifySortChanges(TodoTaskSortOptions previous)
+    {
+        var current = GetSortOptions();
+        if (previous.Mode != current.Mode)
+            OnPropertyChanged(nameof(SortMode));
+        if (previous.IgnoreOrganizing != current.IgnoreOrganizing)
+            OnPropertyChanged(nameof(IgnoreOrganizing));
+    }
+
+    public void LoadSortOptions(IReadOnlyDictionary<string, TodoTaskSortOptions>? saved)
+    {
+        if (saved is null)
+            return;
+        var previous = GetSortOptions();
+        foreach (var (key, options) in saved)
+            if (options is not null && Enum.IsDefined(options.Mode))
+                _sortByKey[key] = options;
+        NotifySortChanges(previous);
+        ApplyCurrentFilter();
+    }
+
+    public IReadOnlyDictionary<string, TodoTaskSortOptions> ExportSortOptions() =>
+        new Dictionary<string, TodoTaskSortOptions>(_sortByKey, StringComparer.OrdinalIgnoreCase);
+
     private string? _selectedListId;
     private string? _selectedTagFilter;
     private string _searchQuery = "";
@@ -111,11 +166,14 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public event EventHandler? SnapshotReloaded;
 
     public ObservableCollection<TodoListItem> CustomLists { get; } = [];
+    public ListSidebarLayout Sidebar { get; private set; } = new([], ListGroupPreferences.Empty);
+    public long SidebarGeneration => _publishedPartitionGeneration;
     public ObservableCollection<TodoListGroupBucket> ListGroupBuckets { get; } = [];
     public ObservableCollection<TodoListItem> UngroupedLists { get; } = [];
     public ObservableCollection<TodoTaskItem> ActiveTasks { get; } = [];
     public ObservableCollection<TodoTaskItem> CompletedTasks { get; } = [];
     public ObservableCollection<TodoChecklistItem> SelectedChecklistItems { get; } = [];
+    public ObservableCollection<TodoReminderEntry> DraftAdditionalReminders { get; } = [];
     public ObservableCollection<TodoCloudAttachment> SelectedAttachments { get; } = [];
     public ObservableCollection<string> Tags { get; } = [];
     public ObservableCollection<TodoTagCountItem> CurrentViewTags { get; } = [];
@@ -152,7 +210,9 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     };
 
     public TodoTaskViewMode CurrentViewMode =>
-        _viewModeByKey.TryGetValue(CurrentViewModeStorageKey, out var mode) ? mode : TodoTaskViewMode.Flat;
+        _viewModeByKey.TryGetValue(ViewPreferenceKey(CurrentViewModeStorageKey), out var mode)
+            ? mode
+            : _viewModeByKey.GetValueOrDefault(CurrentViewModeStorageKey, TodoTaskViewMode.Flat);
 
     public void LoadViewModes(IReadOnlyDictionary<string, string>? saved)
     {
@@ -171,7 +231,8 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     public void SetViewMode(TodoTaskViewMode mode)
     {
-        _viewModeByKey[CurrentViewModeStorageKey] = mode;
+        _viewModeByKey.Remove(CurrentViewModeStorageKey);
+        _viewModeByKey[ViewPreferenceKey(CurrentViewModeStorageKey)] = mode;
         OnPropertyChanged(nameof(CurrentViewMode));
     }
 
@@ -448,8 +509,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public TodoWorkspaceViewModel(
         TodoRepository repository,
         Func<TodoSyncEngine?> syncEngineProvider,
-        Func<DateOnly>? todayProvider = null)
+        Func<DateOnly>? todayProvider = null,
+        Action? playCompletionSound = null)
     {
+        _playCompletionSound = playCompletionSound;
         _repository = repository;
         _syncEngineProvider = syncEngineProvider;
         _todayProvider = todayProvider ?? (() => DateOnly.FromDateTime(DateTime.Now));
@@ -482,7 +545,12 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             ? TodoPartitionKey.Guest()
             : new TodoPartitionKey(deployment.DeploymentKey, authSnapshot.Subject);
 
+        var previousSort = GetSortOptions();
+        var previousGroup = CurrentViewMode;
         await _repository.SwitchPartitionAsync(targetPartition, cancellationToken);
+        NotifySortChanges(previousSort);
+        if (CurrentViewMode != previousGroup)
+            OnPropertyChanged(nameof(CurrentViewMode));
         _publishedPartitionGeneration = -1;
         _publishedSnapshotSequence = 0;
         SelectedTask = null;
@@ -532,12 +600,13 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         }
         _listTitleById = nextListTitles;
 
+        Sidebar = new(snapshot.Lists, snapshot.ResolvedGroupPreferences);
         ListGroupBuckets.Clear();
-        foreach (var bucket in TodoListGroupBucket.BuildBuckets(snapshot.Lists, snapshot.ResolvedGroupPreferences))
+        foreach (var bucket in Sidebar.Groups)
             ListGroupBuckets.Add(bucket);
 
         UngroupedLists.Clear();
-        foreach (var list in snapshot.Lists.Where(l => l.Group is null || string.IsNullOrWhiteSpace(l.Group.Id) || string.IsNullOrWhiteSpace(l.Group.Name)))
+        foreach (var list in Sidebar.Ungrouped)
             UngroupedLists.Add(list);
 
         if (CurrentFilter == TodoSmartFilter.CustomList
@@ -600,6 +669,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             return;
 
         var prevViewMode = CurrentViewMode;
+        var prevSort = GetSortOptions();
         var hadInViewTagFilter = !_inViewTagFilter.IsAll;
 
         CurrentFilter = filter;
@@ -608,6 +678,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         _inViewTagFilter = TodoTagFilter.All;
         if (hadInViewTagFilter)
             OnPropertyChanged(nameof(InViewTagFilter));
+        NotifySortChanges(prevSort);
         if (CurrentViewMode != prevViewMode)
             OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
@@ -616,6 +687,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public void SelectCustomList(string listId)
     {
         var prevViewMode = CurrentViewMode;
+        var prevSort = GetSortOptions();
         var hadInViewTagFilter = !_inViewTagFilter.IsAll;
 
         CurrentFilter = TodoSmartFilter.CustomList;
@@ -624,6 +696,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         _inViewTagFilter = TodoTagFilter.All;
         if (hadInViewTagFilter)
             OnPropertyChanged(nameof(InViewTagFilter));
+        NotifySortChanges(prevSort);
         if (CurrentViewMode != prevViewMode)
             OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
@@ -635,6 +708,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             return;
 
         var prevViewMode = CurrentViewMode;
+        var prevSort = GetSortOptions();
         var hadInViewTagFilter = !_inViewTagFilter.IsAll;
 
         CurrentFilter = TodoSmartFilter.Tag;
@@ -643,6 +717,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         _inViewTagFilter = TodoTagFilter.All;
         if (hadInViewTagFilter)
             OnPropertyChanged(nameof(InViewTagFilter));
+        NotifySortChanges(prevSort);
         if (CurrentViewMode != prevViewMode)
             OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
@@ -703,6 +778,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             DraftReminderEnabled = false;
             DraftReminderDate = null;
             DraftReminderTime = new TimeSpan(9, 0, 0);
+            DraftAdditionalReminders.Clear();
             return;
         }
 
@@ -714,9 +790,11 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         DraftRecurrencePreset = TodoRecurrenceEngine.DetectPreset(task.Recurrence);
         DraftListId = task.ListId;
         DraftTagsText = string.Join(", ", task.Tags);
-        DraftReminderEnabled = task.IsReminderOn && task.ReminderDateTime is not null;
-        if (task.ReminderDateTime is { } rem
-            && DateTimeOffset.TryParse(rem.DateTime, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedRem))
+        var effectiveReminders = task.EffectiveReminders;
+        DraftReminderEnabled = effectiveReminders.Count > 0;
+        DraftAdditionalReminders.Clear();
+        if (effectiveReminders.Count > 0
+            && TodoReminderSelection.TryParseReminderUtc(effectiveReminders[0].AsDateTime(), out var parsedRem))
         {
             var local = parsedRem.ToLocalTime();
             DraftReminderDate = new DateTimeOffset(local.Date);
@@ -727,6 +805,8 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             DraftReminderDate = DraftDueDate;
             DraftReminderTime = new TimeSpan(9, 0, 0);
         }
+        for (var i = 1; i < effectiveReminders.Count; i++)
+            DraftAdditionalReminders.Add(effectiveReminders[i]);
 
         foreach (var step in task.ChecklistItems)
             SelectedChecklistItems.Add(step);
@@ -889,15 +969,20 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     public async Task ToggleTaskCompletedAsync(string taskId, CancellationToken cancellationToken = default)
     {
-        await _repository.ToggleTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
+        var generation = _repository.PartitionGeneration;
+        var result = await _repository.ToggleTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
+        if (result?.NewlyCompleted == true && generation == _repository.PartitionGeneration)
+            _playCompletionSound?.Invoke();
     }
 
     public async Task<bool> MarkTaskCompletedAsync(string taskId, CancellationToken cancellationToken = default)
     {
+        var generation = _repository.PartitionGeneration;
         var modified = await _repository.MarkTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
-        if (modified)
-            await ReloadSnapshotAsync(cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+        if (modified && generation == _repository.PartitionGeneration)
+            _playCompletionSound?.Invoke();
         return modified;
     }
 
@@ -929,16 +1014,27 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             .Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries);
 
         TodoDateTime? nextReminder = null;
+        IReadOnlyList<TodoReminderEntry> nextAdditional = [];
+        var nextIsReminderOn = false;
         if (DraftReminderEnabled)
         {
             var datePart = (DraftReminderDate ?? DraftDueDate ?? new DateTimeOffset(DateTime.Now.Date)).Date;
             var localDt = DateTime.SpecifyKind(datePart.Add(DraftReminderTime), DateTimeKind.Local);
             var utc = new DateTimeOffset(localDt).ToUniversalTime();
-            nextReminder = new TodoDateTime
+            var allDrafts = new List<TodoReminderEntry>(1 + DraftAdditionalReminders.Count)
             {
-                DateTime = utc.ToString("O"),
-                TimeZone = "UTC",
+                new()
+                {
+                    Id = TodoReminderEntry.PrimaryId,
+                    DateTime = utc.ToString("O"),
+                    TimeZone = "UTC",
+                },
             };
+            allDrafts.AddRange(DraftAdditionalReminders);
+            var normalized = TodoReminderNormalizer.Normalize(allDrafts);
+            nextIsReminderOn = normalized.IsReminderOn;
+            nextReminder = normalized.Primary;
+            nextAdditional = normalized.Additional;
         }
 
         await _repository.UpdateTaskDetailsAsync(
@@ -953,8 +1049,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             checklistItems: SelectedChecklistItems.ToList(),
             tags: parsedTags,
             reminderDateTime: nextReminder,
-            isReminderOn: DraftReminderEnabled,
-            clearReminder: !DraftReminderEnabled,
+            isReminderOn: nextIsReminderOn,
+            additionalReminders: nextAdditional,
+            replaceAdditionalReminders: true,
+            clearReminder: !nextIsReminderOn,
             today: _todayProvider(),
             cancellationToken: cancellationToken);
 
@@ -1087,9 +1185,46 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         return restored;
     }
 
-    public async Task SnoozeTaskReminderAsync(string taskId, TimeSpan duration, CancellationToken cancellationToken = default)
+    public bool AddDraftAdditionalReminder(DateTimeOffset localDateTime)
     {
-        await _repository.SnoozeTaskReminderAsync(taskId, DateTimeOffset.UtcNow.Add(duration), cancellationToken);
+        var total = (DraftReminderEnabled ? 1 : 0) + DraftAdditionalReminders.Count;
+        if (total >= TodoReminderEntry.MaxPerTask)
+            return false;
+        var utc = localDateTime.ToUniversalTime();
+        var entry = new TodoReminderEntry
+        {
+            Id = Guid.NewGuid().ToString("D").ToLowerInvariant(),
+            DateTime = utc.ToString("O"),
+            TimeZone = "UTC",
+        };
+        if (!DraftReminderEnabled)
+        {
+            var local = utc.ToLocalTime();
+            DraftReminderEnabled = true;
+            DraftReminderDate = new DateTimeOffset(local.Date);
+            DraftReminderTime = local.TimeOfDay;
+            return true;
+        }
+        DraftAdditionalReminders.Add(entry);
+        return true;
+    }
+
+    public bool RemoveDraftAdditionalReminder(string reminderId)
+    {
+        var existing = DraftAdditionalReminders.FirstOrDefault(r => string.Equals(r.Id, reminderId, StringComparison.Ordinal));
+        if (existing is null)
+            return false;
+        DraftAdditionalReminders.Remove(existing);
+        return true;
+    }
+
+    public async Task SnoozeTaskReminderAsync(
+        string taskId,
+        TimeSpan duration,
+        string? reminderId = null,
+        CancellationToken cancellationToken = default)
+    {
+        await _repository.SnoozeTaskReminderAsync(taskId, DateTimeOffset.UtcNow.Add(duration), reminderId, cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
     }
 
@@ -1097,6 +1232,18 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         await _repository.SetListGroupAsync(listId, groupId, groupTitle, cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task<bool> MoveSidebarItemAsync(
+        SidebarItem item,
+        SidebarTarget target,
+        long expectedGeneration,
+        CancellationToken cancellationToken = default)
+    {
+        if (!await _repository.MoveSidebarItemAsync(item, target, expectedGeneration, cancellationToken))
+            return false;
+        await ReloadSnapshotAsync(cancellationToken);
+        return true;
     }
 
     public async Task ToggleListGroupCollapsedAsync(string groupId, CancellationToken cancellationToken = default)
@@ -1148,6 +1295,22 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     public IReadOnlyList<TodoTaskItem> GetActiveReminderTasks() =>
         _allTasks.Where(t => !t.IsCompleted && t.IsReminderOn && t.ReminderDateTime is not null).ToList();
+
+    public IReadOnlyList<TodoListItem> GetQuickAddLists()
+    {
+        var latest = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+        void Record(string id, string? createdAt)
+        {
+            if (CompletedCleanupTimestampHelper.ParseTimestamp(createdAt) is { } time && time > latest.GetValueOrDefault(id))
+                latest[id] = time;
+        }
+        foreach (var list in CustomLists)
+            Record(list.Id, list.CreatedAt);
+        foreach (var task in _allTasks)
+            if (task.ListId is { } id)
+                Record(id, task.CreatedAt);
+        return CustomLists.OrderByDescending(list => latest.GetValueOrDefault(list.Id)).ToList();
+    }
 
     public IReadOnlyList<TodoTaskItem> GetAllTasksSnapshot() => _allTasks;
 
@@ -1457,9 +1620,14 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         bool completed,
         CancellationToken cancellationToken = default)
     {
+        var generation = _repository.PartitionGeneration;
         var count = await _repository.BatchSetTasksCompletedAsync(taskIds, completed, _todayProvider(), cancellationToken);
         if (count > 0)
+        {
             await ReloadSnapshotAsync(cancellationToken);
+            if (completed && generation == _repository.PartitionGeneration)
+                _playCompletionSound?.Invoke();
+        }
         return count;
     }
 
@@ -1660,10 +1828,11 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
         var filteredList = filtered.ToList();
         var activeSource = filteredList.Where(t => !t.IsCompleted);
-        IEnumerable<TodoTaskItem> sortedActive = _sortMode switch
+        var sort = GetSortOptions();
+        IEnumerable<TodoTaskItem> sortedActive = sort.Mode switch
         {
             TodoSortMode.Updated => activeSource
-                .OrderByDescending(UpdatedEpochMs)
+                .OrderByDescending(t => sort.UpdatedKey(t.UpdatedAt, t.LastActivityAt))
                 .ThenBy(t => t.Id, StringComparer.Ordinal),
             TodoSortMode.Created => activeSource
                 .OrderByDescending(CreatedEpochMs)
