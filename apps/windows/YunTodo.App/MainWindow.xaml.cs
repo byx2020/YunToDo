@@ -146,6 +146,8 @@ public sealed partial class MainWindow : Window
     private Border? _activeSidebarMarker;
     private long _lastSidebarScrollMs;
     private string? _draggingTaskId;
+    private (long Generation, string Route, string[] Ids, int Source)? _taskReorder;
+    private bool _savingTaskOrder;
     private Func<Task>? _bannerUndoAction;
     private string? _bannerUndoOriginatingSubject;
     private string? _lastSyncedSharedProfileKey;
@@ -2257,6 +2259,7 @@ public sealed partial class MainWindow : Window
         InspectorRetryBtn.Visibility = Visibility.Collapsed;
         SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
         _draggingTaskId = null;
+        ClearTaskReorder();
         EndSidebarDrag();
         ClearStatusBannerUndo();
     }
@@ -2309,6 +2312,14 @@ public sealed partial class MainWindow : Window
         {
             EndSidebarDrag();
             _draggingTaskId = personalTask.Id;
+            ClearTaskReorder();
+            if (ReferenceEquals(sender, ActiveTasksView) && e.Items.Count == 1 && CanDropActiveTask())
+            {
+                var ids = _personalActiveRows.Select(row => row.TaskId).ToArray();
+                var source = Array.IndexOf(ids, personalTask.Id);
+                if (source >= 0)
+                    _taskReorder = (ViewModel.SidebarGeneration, ViewModel.CurrentViewModeStorageKey, ids, source);
+            }
             e.Data.RequestedOperation = DataPackageOperation.Move;
             e.Data.SetText($"task:{personalTask.Id}");
         }
@@ -2317,7 +2328,91 @@ public sealed partial class MainWindow : Window
     private void OnPersonalTaskDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
     {
         _draggingTaskId = null;
+        ClearTaskReorder();
         ClearSidebarMarker();
+    }
+
+    private void ClearTaskReorder()
+    {
+        _taskReorder = null;
+        TaskInsertionMarker.Visibility = Visibility.Collapsed;
+    }
+
+    private bool CanDropActiveTask() =>
+        !_savingTaskOrder && !_isSharedMode && !_isMultiSelectMode
+        && string.IsNullOrWhiteSpace(_pendingSearchQuery) && ViewModel.CanReorderTasks();
+
+    private (int Index, double Y)? TaskInsertionAt(DragEventArgs e)
+    {
+        if (_taskReorder is not { } drag || _draggingTaskId != drag.Ids[drag.Source]
+            || drag.Generation != ViewModel.SidebarGeneration || drag.Route != ViewModel.CurrentViewModeStorageKey
+            || !CanDropActiveTask() || ActiveTasksView.ItemsPanelRoot is not { } panel)
+            return null;
+
+        // Only hit-test realized rows, never the completed section in the footer.
+        foreach (var child in panel.Children)
+        {
+            if (child is not ListViewItem row || row.ActualHeight <= 0)
+                continue;
+            var y = e.GetPosition(row).Y;
+            if (y < 0 || y > row.ActualHeight)
+                continue;
+            var index = ActiveTasksView.IndexFromContainer(row);
+            if (index < 0 || index >= drag.Ids.Length)
+                return null;
+            var below = y >= row.ActualHeight / 2;
+            var offset = index + (below ? 1 : 0);
+            if (offset == drag.Source || offset == drag.Source + 1)
+                return null;
+            return (offset, e.GetPosition(TasksContentHost).Y - y + (below ? row.ActualHeight : 0));
+        }
+        return null;
+    }
+
+    private void OnActiveTaskDragOver(object sender, DragEventArgs e)
+    {
+        e.Handled = true;
+        if (TaskInsertionAt(e) is not { } insertion)
+        {
+            e.AcceptedOperation = DataPackageOperation.None;
+            TaskInsertionMarker.Visibility = Visibility.Collapsed;
+            return;
+        }
+        e.AcceptedOperation = DataPackageOperation.Move;
+        e.DragUIOverride.Caption = "调整待办顺序";
+        TaskInsertionMarker.Margin = new Thickness(0, Math.Max(0, insertion.Y - 1), 8, 0);
+        TaskInsertionMarker.Visibility = Visibility.Visible;
+    }
+
+    private void OnActiveTaskDragLeave(object sender, DragEventArgs e) =>
+        TaskInsertionMarker.Visibility = Visibility.Collapsed;
+
+    private async void OnActiveTaskDrop(object sender, DragEventArgs e)
+    {
+        e.Handled = true;
+        TaskInsertionMarker.Visibility = Visibility.Collapsed;
+        if (_taskReorder is not { } drag || TaskInsertionAt(e) is not { } insertion
+            || !drag.Ids.SequenceEqual(ViewModel.ActiveTasks.Select(t => t.Id)))
+            return;
+        e.AcceptedOperation = DataPackageOperation.Move;
+        _savingTaskOrder = true;
+        try
+        {
+            if (await ViewModel.ReorderTaskAsync(drag.Ids[drag.Source], insertion.Index))
+            {
+                SavePersistedViewModes();
+                FlushPendingUiSync();
+            }
+        }
+        catch (Exception)
+        {
+            if (drag.Generation == ViewModel.SidebarGeneration)
+                ViewModel.StatusBannerMessage = "未能保存待办顺序，请重试。";
+        }
+        finally
+        {
+            _savingTaskOrder = false;
+        }
     }
 
     private void OnInboxNavDragOver(object sender, DragEventArgs e)
@@ -8272,10 +8367,10 @@ public sealed partial class MainWindow : Window
 
         var seq = _sharedCacheOrder.NextSequence();
         var originStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
-        var completing = value?.IsCompleted == true
-            && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
+        var previous = IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
             && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId
-            && _activeSharedSnapshot.Tasks.Any(t => t.Id == taskId && t.Version == expectedVersion && t.Value?.IsCompleted == false);
+            ? _activeSharedSnapshot.Tasks.FirstOrDefault(t => t.Id == taskId && t.Version == expectedVersion && t.DeletedAt is null)?.Value
+            : null;
         try
         {
             var outcome = await _app.SharedApiClient.MutateTaskAsync(
@@ -8288,7 +8383,8 @@ public sealed partial class MainWindow : Window
                 subject);
             if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
                 await LoadSharedSnapshotAsync(listId, forceRefresh: true);
-            if (completing && outcome.Task is { IsCompleted: true, DeletedAt: null }
+            if (outcome.Task is { DeletedAt: null }
+                && SharedChecklistHelper.HasConfirmedCompletion(previous, value, outcome.Task.Value)
                 && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
                 && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId)
             {
@@ -8303,14 +8399,14 @@ public sealed partial class MainWindow : Window
                         isSuperseded = current is null
                             || current.DeletedAt is not null
                             || current.Version > outcome.Task.Version
-                            || !current.IsCompleted;
+                            || !SharedChecklistHelper.HasConfirmedCompletion(previous, value, current.Value);
                     }
                 }
                 else if (current is not null)
                 {
                     isSuperseded = current.DeletedAt is not null
                         || current.Version > outcome.Task.Version
-                        || !current.IsCompleted;
+                        || !SharedChecklistHelper.HasConfirmedCompletion(previous, value, current.Value);
                 }
                 if (!isSuperseded)
                     CompletionSound.Play();

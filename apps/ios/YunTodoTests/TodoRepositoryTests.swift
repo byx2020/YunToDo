@@ -67,6 +67,33 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
     }
 
     @MainActor
+    func testStepChimeRespectsSoundSettingAndUncheck() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+        var plays = 0
+        let feedback = TodoFeedbackEngine(defaults: defaults) { plays += 1 }
+        repo.onStepCompleted = { feedback.playSubtaskCompleted() }
+        let taskId = try XCTUnwrap(repo.createTask(title: "测试提示音")).id
+        let task = try XCTUnwrap(repo.addChecklistItem(taskId: taskId, displayName: "步骤"))
+        let stepId = try XCTUnwrap(task.value.checklistItems.first?.id)
+        func check(_ checked: Bool) {
+            _ = repo.updateTask(taskId: taskId, checklistChanges: [.setChecked(id: stepId, isChecked: checked)])
+        }
+        _ = repo.updateTask(taskId: "missing", checklistChanges: [.setChecked(id: stepId, isChecked: true)])
+        XCTAssertEqual(plays, 0)
+        check(true)
+        XCTAssertEqual(plays, 1)
+        check(true)
+        check(false)
+        defaults.set(false, forKey: TodoFeedbackPreferences.soundEnabledKey)
+        check(true)
+        XCTAssertEqual(plays, 1)
+    }
+
+    @MainActor
     func testChimeOnlyForSuccessfulLocalCompletion() throws {
         let (repo, store, defaults, suite, url) = try makeRepo()
         defer {
@@ -987,6 +1014,27 @@ extension TodoRepositoryTests {
         XCTAssertNil(repo.getTask(taskId: "clean-old-2"))
         XCTAssertNil(repo.getTask(taskId: "clean-recent-1"))
         XCTAssertNotNil(repo.getTask(taskId: "clean-active-1"))
+    }
+
+    @MainActor
+    func testRenameChecklistStepPreservesCompletionAndOtherSteps() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+        let task = try XCTUnwrap(repo.createTask(title: "编辑步骤"))
+        let first = try XCTUnwrap(repo.addChecklistItem(taskId: task.id, displayName: "原文"))
+        let id = try XCTUnwrap(first.value.checklistItems.first?.id)
+        _ = repo.toggleChecklistItem(taskId: task.id, itemIndex: 0)
+        _ = repo.addChecklistItem(taskId: task.id, displayName: "新增")
+        let updated = try XCTUnwrap(repo.updateTask(taskId: task.id, checklistChanges: [
+            .renamed(id: id, displayName: "修改后"),
+            .renamed(id: "deleted", displayName: "已删除"),
+        ]))
+        XCTAssertEqual(updated.value.checklistItems.map(\.displayName), ["修改后", "新增"])
+        XCTAssertEqual(updated.value.checklistItems.map(\.isChecked), [true, false])
+        XCTAssertEqual(updated.value.checklistItems.first?.id, id)
     }
 
     @MainActor
